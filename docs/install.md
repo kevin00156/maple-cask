@@ -13,7 +13,7 @@ git clone https://github.com/kevin00156/maple-cask.git && cd maple-cask/packagin
 套件會一併裝好依賴與下面第 2、3 步的系統設定;能用套件就用套件。
 ```bash
 git clone https://github.com/kevin00156/maple-cask.git && cd maple-cask
-sudo apt install gamescope winetricks mingw-w64 python3-requests python3-cryptography   # Arch 系換成對應的套件
+sudo apt install gamescope winetricks cabextract libunwind8 mingw-w64 python3-requests python3-cryptography   # 其他發行版見 README「需求」的對照表
 
 # 1. 把 maple 放進 PATH
 mkdir -p ~/.local/bin && ln -sf "$PWD/tools/maple" ~/.local/bin/maple

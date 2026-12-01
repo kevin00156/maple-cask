@@ -715,8 +715,8 @@ def build_mapletype() -> str | None:
         print(r.stderr.strip(), file=sys.stderr)
     if have:
         return None
-    return ("沒有 mapletype.exe,也編不出來(要 mingw-w64):\n"
-            f"      sudo apt install mingw-w64 && cd {HERE} && {cmd}")
+    return ("沒有 mapletype.exe,也編不出來(要 mingw,套件名見 README「需求」):\n"
+            f"      cd {HERE} && {cmd}")
 
 
 def wine_ready() -> str | None:

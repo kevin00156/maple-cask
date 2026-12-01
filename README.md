@@ -12,13 +12,29 @@ maple-cask(楓木桶)—— 台版新楓之谷 in Linux。
 - 這仍是**非官方環境**,橘子 / Nexon 的服務條款怎麼看待它,本專案無法保證。用自己的帳號,自己承擔。
 
 ## 需求
-- Linux x86_64,有 Vulkan 的 GPU 驅動(實測 NVIDIA;AMD / Intel 未測)
+- Linux x86_64,glibc 2.38 以上(runner 要的;Debian 12、Ubuntu 22.04 太舊,`maple setup` 第 1 步之前就會停)
+- 有 Vulkan 的 GPU 驅動(實測 NVIDIA;AMD / Intel 未測)
 - `zh_TW.UTF-8` locale:
   ```bash
   sudo locale-gen zh_TW.UTF-8                                                            # Ubuntu
   sudo sed -i 's/^# *zh_TW.UTF-8 UTF-8/zh_TW.UTF-8 UTF-8/' /etc/locale.gen && sudo locale-gen   # Debian、Arch 系
+  sudo dnf install glibc-langpack-zh                                                     # Fedora
   locale -a | grep -i zh_TW     # 有 zh_TW.utf8 才算數
   ```
+- 套件:apt / Arch 套件安裝會自動裝好(Vulkan 驅動除外);git clone 要自己裝。腳本缺哪個會說「缺 X」並指回這裡。
+
+  | 缺的東西 | 用途 | Ubuntu / Debian | Arch | Fedora |
+  |---|---|---|---|---|
+  | `gamescope` | 開遊戲 | `gamescope` | `gamescope` | `gamescope` |
+  | `winetricks`、`cabextract` | `maple setup` 第 4 步裝 VC++ runtime | `winetricks cabextract` | `winetricks`(會帶 cabextract) | `winetricks`(會帶 cabextract) |
+  | `libunwind.so.8` | runner 的 ntdll.so 要它 | `libunwind8` | `libunwind` | `libunwind` |
+  | Vulkan loader 與驅動 | DXVK | `libvulkan1`,AMD / Intel 加 `mesa-vulkan-drivers` | `vulkan-icd-loader`,加 `vulkan-radeon` / `vulkan-intel` / `nvidia-utils` 其一 | `vulkan-loader`,AMD / Intel 加 `mesa-vulkan-drivers` |
+  | python 套件 | `maple login` | `python3-requests python3-cryptography` | `python-requests python-cryptography` | `python3-requests python3-cryptography` |
+  | mingw(只有 git clone 要) | 編 `tools/*.c` 的小工具 | `mingw-w64` | `mingw-w64-gcc` | `mingw64-gcc` |
+
+  Ubuntu 的 gamescope 在 multiverse,Debian 的在 trixie-backports、winetricks 在 contrib(見「安裝」)。NVIDIA 的 Vulkan 驅動跟著
+  顯示卡驅動裝。SteamOS 的系統分割區唯讀,winetricks、cabextract 放 `~/.local/bin` 的做法見
+  [known-issues「SteamOS」](docs/known-issues.md#steamos--steam-deck安裝流程能走完遊戲畫面還沒驗證2026-10-01vm-實測)。
 - 遊戲本體(約 70GB):有現成的目錄就在第一次開 `maple` 時告訴它路徑;沒有的話 `maple` 會問要不要用
   [cmsdl](https://github.com/HikariCalyx/cmsdl) 從橘子的 CDN 下載
 - 一支 beanfun 手機 App(QR 登入用)

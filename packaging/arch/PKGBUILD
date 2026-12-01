@@ -19,7 +19,7 @@ pkgdesc='MapleStory TW launcher for Linux (gamescope + patched wine, beanfun OTP
 arch=(any)
 url=https://github.com/kevin00156/maple-cask
 license=('LGPL-2.1-or-later')
-depends=(gamescope winetricks python python-requests python-cryptography)
+depends=(gamescope winetricks libunwind python python-requests python-cryptography)
 makedepends=(mingw-w64-gcc)
 optdepends=(
     'libsecret: passkey 自動重登時把憑證存進 Secret Service(secret-tool)'
