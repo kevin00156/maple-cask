@@ -66,6 +66,14 @@ need="未設定;用 maple setup,或先 source ~/.config/maplestory-tw/env.sh 再
 WINE=$WINE_ROOT/bin/wine
 WINESERVER=$WINE_ROOT/bin/wineserver
 [ -x "$WINE" ] || { echo "找不到 $WINE"; exit 1; }
+# runner 載不起 ntdll.so 時 wine 只丟一行英文就死:先用 ldd 講清楚缺哪個 .so、還是 glibc 太舊(兩種都印 not found)
+missing=$(command -v ldd >/dev/null && LC_ALL=C ldd "$WINE_ROOT/lib/wine/x86_64-unix/ntdll.so" 2>&1 | grep 'not found' || true)
+if [ -n "$missing" ]; then
+    echo "runner 在這台機器上跑不起來,ldd 說:"
+    echo "$missing"
+    echo "缺 .so:各發行版的套件名見 README「需求」;GLIBC_2.xx not found:發行版太舊(要 glibc 2.38 以上)"
+    exit 1
+fi
 [ -f "$GAME_DIR/MapleStory.exe" ] || { echo "$GAME_DIR 裡沒有 MapleStory.exe"; exit 1; }
 locale_ok || exit 1
 export WINE WINESERVER WINEPREFIX WINEARCH=win64
@@ -120,7 +128,7 @@ if [ -f "$SYS32/vcruntime140_threads.dll" ]; then
     echo "   已裝過"
 else
     for t in winetricks cabextract; do
-        command -v $t >/dev/null || { echo "需要 $t(Ubuntu/Debian:sudo apt install $t;SteamOS 見 docs/known-issues.md「SteamOS」)"; exit 1; }
+        command -v $t >/dev/null || { echo "缺 $t,各發行版的套件名見 README「需求」"; exit 1; }
     done
     # 多組平行 setup(maple update)時,winetricks 的下載快取是共用的,同時下載會互踩
     mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/maplestory-tw"
@@ -148,8 +156,8 @@ if [ -n "${FONTS_DIR:-}" ]; then
             echo "   編 gamefont.exe:$build"
             (cd "$REPO/tools" && eval "$build")
         else
-            echo "   沒有 gamefont.exe,也沒有 mingw,略過字型驗證。要驗的話:"
-            echo "     sudo apt install mingw-w64 && cd $REPO/tools && $build"
+            echo "   沒有 gamefont.exe,也缺 mingw(套件名見 README「需求」),略過字型驗證。裝好之後要驗的話:"
+            echo "     cd $REPO/tools && $build"
         fi
     fi
     # 圖寫進 prefix,不要在使用者的工作目錄留垃圾(不帶參數的話 exe 會寫在 cwd);多組平行跑也不會寫同一個檔

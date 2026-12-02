@@ -20,7 +20,7 @@ if [ -z "${WINE_ROOT:-}" ]; then
     source "${MAPLE_ENV:-$CFG/env.sh}"
 fi
 : "${WINE_ROOT:?請設定 WINE_ROOT(見 env.example)}" "${WINEPREFIX:?請設定 WINEPREFIX}"
-command -v gamescope >/dev/null || { echo "找不到 gamescope(Ubuntu/Debian:sudo apt install gamescope)" >&2; exit 1; }
+command -v gamescope >/dev/null || { echo "缺 gamescope,各發行版的套件名見 README「需求」" >&2; exit 1; }
 # 只看「這個 prefix」的 wineserver:多開時別的實例(別的 prefix)在跑不相干
 if prefix_has "$WINEPREFIX" -x wineserver; then
     echo "這個 prefix 的 wineserver 還活著;先關遊戲,再 WINEPREFIX=$WINEPREFIX \"$WINE_ROOT/bin/wineserver\" -k,不然 explorer 的 desktop 留在桌面的 display" >&2; exit 2
