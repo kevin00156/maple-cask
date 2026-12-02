@@ -810,8 +810,20 @@ def game_screenshot(pid: str) -> bytes | None:
     return None
 
 
-def wait_for_login_screen(timeout_sec: int) -> bool:
+def alive(pid: int) -> bool:
+    """行程還在(殭屍不算:gamescope 死了、父行程還沒收屍時 /proc 還在)。"""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+    except (OSError, IndexError):
+        return False
+
+
+def wait_for_login_screen(timeout_sec: int, watch_pid: int = 0) -> bool:
     """等遊戲載到登入表單。等到回 True。
+
+    watch_pid:maple 剛開的 gamescope(gs-run.sh exec 成它,遊戲結束它就結束)。它死了 = 遊戲起不來
+    (gamescope 在這張 GPU 起不來、沒有 Vulkan ICD…),馬上放棄,不要空等滿 timeout_sec(MC-10)。
 
     給「先開遊戲、再鑄 OTP」這個順序用的:OTP 只有 2 分鐘的窗口,表單出現了才鑄。
     MapleStory.exe 的第一條 :443 連線只當「可以開始看畫面」:2026-09-27 量的 5 輪都在表單前後幾秒,
@@ -822,6 +834,9 @@ def wait_for_login_screen(timeout_sec: int) -> bool:
     print(f"  等遊戲載到登入表單(最多 {timeout_sec} 秒)…", flush=True)
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
+        if watch_pid and not alive(watch_pid):
+            print("  遊戲已經結束,沒等到登入表單", flush=True)
+            return False
         for pid in game_pids():
             try:
                 with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -840,6 +855,9 @@ def wait_for_login_screen(timeout_sec: int) -> bool:
             break                  # 截圖+判斷一輪約 0.65 秒,本身就是節流,不必再睡
         else:
             time.sleep(0.5)
+    inst = os.environ.get("MAPLE_INSTANCE")
+    print(f"  {timeout_sec} 秒內沒等到登入表單。表單其實已經在畫面上的話:maple{f' -{inst}' if inst else ''} otp"
+          "(直接鑄、打進去)", flush=True)
     return False
 
 
@@ -1061,8 +1079,9 @@ def cmd_otp(args) -> int:
             save_remembered(acct)  # 記住這次選的,下次不用再打 --name
         # 先選帳號再等視窗:不然人要乾等幾十秒才被問要用哪個帳號
         if args.wait_game:
-            if not wait_for_login_screen(args.wait_game):
-                print("  沒等到登入表單,還是照鑄(自己看畫面,打不進去就從剪貼簿貼)")
+            # 沒等到就不鑄:OTP 只有 2 分鐘、打錯要重開遊戲,鑄了也打不進去(MC-10)
+            if not wait_for_login_screen(args.wait_game, getattr(args, "watch_pid", 0)):
+                return die("  不鑄 OTP(只有 2 分鐘,打不進去就白燒一張)")
         try:
             otp = bfotp.get_otp(login.session, login.web_token, acct, *SERVICE)
         except (bfotp.BFError, requests.RequestException):
@@ -1247,6 +1266,8 @@ def main() -> int:
     ap.add_argument("--no-clip", action="store_true", help="不要寫進剪貼簿")
     ap.add_argument("--wait-game", type=int, metavar="秒", default=0,
                     help="先等遊戲載到登入表單再鑄 OTP(配合『先開遊戲』的流程)")
+    ap.add_argument("--watch-pid", type=int, metavar="PID", default=0,
+                    help="配合 --wait-game:這個行程(maple 開的 gamescope)結束就不等了、不鑄 OTP")
     ap.add_argument("--no-type", action="store_true",
                     help="就算遊戲開著也不要自動輸入,只複製")
     ap.add_argument("--no-submit", action="store_true",

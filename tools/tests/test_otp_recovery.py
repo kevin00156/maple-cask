@@ -229,6 +229,22 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(cli.requests.RequestException): cli.cmd_otp(self.args)
         self.login.assert_not_called(); self.otp.assert_called_once()
 
+    def test_no_login_form_no_otp(self):
+        # MC-10:沒等到表單(逾時或遊戲已死)不鑄 OTP,回非 0
+        self.args.wait_game = 1
+        self.args.watch_pid = 4242
+        wait = self.mock(cli, 'wait_for_login_screen', return_value=False)
+        self.assertEqual(cli.cmd_otp(self.args), 1)
+        wait.assert_called_once_with(1, 4242)
+        self.otp.assert_not_called(); self.deliver.assert_not_called()
+
+    def test_wait_gives_up_when_watched_pid_dead(self):
+        self.mock(cli, 'alive', return_value=False)
+        pids = self.mock(cli, 'game_pids', return_value=[])
+        with patch('sys.stdout', io.StringIO()):
+            self.assertFalse(cli.wait_for_login_screen(240, 4242))
+        pids.assert_not_called()
+
     def test_initial_qr_new_session_otp_fault_no_more_login(self):
         self.open.side_effect = cli.bfotp.BFError('no saved session')
         self.args.qr = True

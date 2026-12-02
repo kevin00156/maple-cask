@@ -210,8 +210,20 @@ ensure_prefix() {
     "$HERE/../prefix/setup-prefix.sh"
 }
 
+# cmd_game 開的 gamescope 行程與它的 log。gs-run.sh exec 成 gamescope,遊戲結束它才結束:它死了 = 遊戲沒起來
+GS_PID='' GS_LOG=''
+
+# 遊戲沒起來:錯誤只在 log 裡,印最後幾行出來,不要叫人自己去翻
+launch_failed() {
+    [ -n "$GS_PID" ] && ! kill -0 "$GS_PID" 2>/dev/null || return 1
+    echo "遊戲沒起來。log($GS_LOG)最後幾行:" >&2
+    tail -n 15 "$GS_LOG" | sed 's/^/  /' >&2
+}
+
 cmd_game() {
     if game_running; then echo "遊戲已經在跑,不重開"; return 0; fi
+    # gs-run.sh 的前置檢查在這裡先做:它在背景跑,失敗只會寫進 log(MC-10)
+    command -v gamescope >/dev/null || { echo "找不到 gamescope(Ubuntu/Debian:sudo apt install gamescope;Arch:pacman -S gamescope)" >&2; return 1; }
     "$HERE/maple-game" sync || echo "⚠ 遊戲更新檢查出錯,照開" >&2
     ensure_game || return 1
     ensure_prefix || return 1
@@ -219,15 +231,18 @@ cmd_game() {
         echo "wineserver 還活著但沒遊戲 → 先殺,不然 explorer 的 desktop 留在錯的 display"
         "$HERE/kill-prefix.sh"
     fi
-    local log
-    log=$CACHE/gs${MAPLE_INSTANCE:+-$MAPLE_INSTANCE}-$(date +%m%d-%H%M%S).log
-    mkdir -p "$(dirname "$log")"
-    MAPLE_LOG=$log setsid -f "$HERE/gs-run.sh" >>"$log" 2>&1     # setsid:Ctrl-C 這個終端機不會連遊戲一起殺
-    echo "遊戲啟動中(gamescope)。log → $log"
+    GS_LOG=$CACHE/gs${MAPLE_INSTANCE:+-$MAPLE_INSTANCE}-$(date +%m%d-%H%M%S).log
+    mkdir -p "$(dirname "$GS_LOG")"
+    # setsid:Ctrl-C 這個終端機不會連遊戲一起殺。不用 -f:背景的子行程不是 process group leader,
+    # setsid 不必 fork、直接 exec,$! 就是之後的 gamescope
+    MAPLE_LOG=$GS_LOG setsid "$HERE/gs-run.sh" >>"$GS_LOG" 2>&1 </dev/null &
+    GS_PID=$!
+    echo "遊戲啟動中(gamescope)。log → $GS_LOG"
 }
 
-# 等登入表單最多 4 分鐘,出現才鑄 OTP,不跟 2 分鐘窗口賽跑。遊戲行程還沒起來也照等(maple 剛開完遊戲就是這樣)
-wait_login() { "$HERE/maple-login" --wait-game 240 "$@"; }
+# 等登入表單最多 4 分鐘,出現才鑄 OTP,不跟 2 分鐘窗口賽跑;沒等到就不鑄。遊戲行程還沒起來也照等
+# (maple 剛開完遊戲就是這樣),但剛開的 gamescope 死了就不等
+wait_login() { "$HERE/maple-login" --wait-game 240 ${GS_PID:+--watch-pid "$GS_PID"} "$@"; }
 
 cmd_login() {
     game_running || { echo "遊戲沒在跑;先 maple game" >&2; return 1; }
@@ -253,8 +268,9 @@ cmd_status() {
 }
 
 case "${1:-}" in
-    "")      cmd_game; wait_login || echo "自動登入沒做成,自己登" ;;
-    game)    shift; cmd_game "$@" ;;
+    "")      cmd_game; wait_login || { launch_failed && exit 1; echo "自動登入沒做成,自己登"; } ;;
+    game)    shift; cmd_game "$@"
+             [ -z "$GS_PID" ] || { sleep 3; ! launch_failed; } ;;   # gamescope 起不來通常一兩秒內就死
     login)   shift; cmd_login "$@" ;;
     stop)    cmd_stop ;;
     setup)   cmd_setup ;;
