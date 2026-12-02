@@ -1,0 +1,73 @@
+# 每天看 HikariCalyx/cmsdl 有沒有新的正式版(prerelease 不算);有就開 PR 改 build/CMSDL_VERSION 與 build/CMSDL_SHA256。
+# 不在使用者端動態追最新版:sha 釘死才擋得住上游 release 被換掉,行為變更也要先實測(見 PR 內文的清單)才發出去。
+# sha256 是這裡下載當下算的;實測時用的就是同一個檔(maple-game fetch 會對這個 sha),之後上游換檔會被擋。
+#
+# 需要 repo 設定:Settings → Actions → General → Workflow permissions →
+#   勾「Allow GitHub Actions to create and approve pull requests」,不然 gh pr create 會被拒。
+# 用 GITHUB_TOKEN 開的 PR 不會觸發其他 workflow(這個 repo 目前也沒有 PR 觸發的 workflow)。
+name: cmsdl-bump
+
+on:
+  schedule:
+    - cron: '17 1 * * *'   # 台灣 09:17
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: HikariCalyx/cmsdl
+      ASSET: cmsdl_x86-64-linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 比版本,有新版就開 PR
+        run: |
+          set -euo pipefail
+          # releases/latest 本來就排除 prerelease 與 draft
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" -q .tag_name)
+          cur=$(<build/CMSDL_VERSION)
+          [ "$tag" != "$cur" ] || { echo "已是最新:$cur"; exit 0; }
+          branch=cmsdl-$tag
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "$branch 已存在(PR 開過了)"; exit 0
+          fi
+
+          gh release download "$tag" -R "$UPSTREAM" -p "$ASSET" -D "$RUNNER_TEMP/cmsdl"
+          sha=$(sha256sum "$RUNNER_TEMP/cmsdl/$ASSET" | cut -d' ' -f1)
+          echo "$tag" >build/CMSDL_VERSION
+          echo "$sha" >build/CMSDL_SHA256
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -qam "cmsdl $cur → $tag"
+          git push -q origin "$branch"
+
+          # 上游 release notes 放在 ~~~~ 區塊裡:原樣顯示,裡面的 @ 也不會去通知人
+          notes=$(gh release view "$tag" -R "$UPSTREAM" -q .body --json body)
+          cat >"$RUNNER_TEMP/body.md" <<EOF
+          cmsdl $cur → $tag(https://github.com/$UPSTREAM/releases/tag/$tag)
+
+          \`$ASSET\` sha256:\`$sha\`
+
+          ## merge 前實測(真的遊戲目錄)
+          - [ ] \`cmsdl tms --upgrade-path-check latest <GAME_DIR>\` 還印 \`current version:\` / \`target version:\`(\`tools/maple-game\` 的 \`behind()\` 靠它)
+          - [ ] 熱修補中途 ^C 再跑,裝上去的 MapleStory.exe 不是全零(決定 \`update_main()\` 的 \`rm -f ExePatch.dat\` 和 \`holey()\` 要不要留)
+          - [ ] 已是最新時 \`--patch latest\` 會不會重下 177MB 的 ExePatch.dat(\`behind()\` 先自己檢查就是為了這個)
+          - [ ] \`maple update\` 之後開一次遊戲,能進到選伺服器畫面
+          - [ ] \`docs/known-issues.md\` 裡標了「cmsdl v0.2.9」的行為,有變的話更新
+
+          merge 之後要發新版 maple-cask,使用者才會拿到。
+
+          ## 上游 release notes
+          ~~~~text
+          $notes
+          ~~~~
+          EOF
+          gh pr create --head "$branch" --title "cmsdl $tag" --body-file "$RUNNER_TEMP/body.md"
