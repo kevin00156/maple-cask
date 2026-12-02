@@ -197,15 +197,17 @@ refresh_prefixes() {
 synced_check() {
     local ver
     ver=$(version)
-    [ -f "$MAIN_ENV" ] || return 0     # 沒設定檔:判斷不了 runner 歸誰管
+    [ -n "$ver" ] && [ -f "$MAIN_ENV" ] || return 0     # 沒設定檔:判斷不了 runner 歸誰管
     # 對不上只警告、照開:舊 runner 還在原位能玩,擋下來反而開不了遊戲;maple update 才擋
     [ -z "$(mismatch)" ] || { echo "⚠ env.sh 的 WINE_ROOT 不在資料目錄 $DATA 底下,runner 不會更新;maple update 會說怎麼改" >&2; return 0; }
-    [ -n "$ver" ] && [ "$(synced)" != "$ver" ] || return 0
-    if [ ! -f "$SYNCED" ]; then
-        if [ -n "$(runner_why)" ] || [ -e "$RUNNERS/current" ]; then mark_synced "$ver"; return 0; fi
-        echo "第一次使用:下載 $ver 的 wine runner 並建 prefix"
+    # runner 歸 maple update 管卻不在(第一次用、被刪、或剛把 WINE_ROOT 改過來):版本號對也不算同步
+    if [ -z "$(runner_why)" ] && [ ! -e "$RUNNERS/current" ]; then
+        if [ -f "$SYNCED" ]; then echo "找不到 wine runner($RUNNERS/current):下載 $ver 的 runner"
+        else echo "第一次使用:下載 $ver 的 wine runner 並建 prefix"; fi
         return 1
     fi
+    [ "$(synced)" != "$ver" ] || return 0
+    if [ ! -f "$SYNCED" ]; then mark_synced "$ver"; return 0; fi
     echo "腳本已更新到 $ver,同步 runner 與 prefix"
     return 1
 }
@@ -262,6 +264,7 @@ sync_to() {
     local ver=$1 rwhy cur changed=
     rwhy=$(runner_why)
     cur=$(readlink "$RUNNERS/current" 2>/dev/null || true)
+    [ -e "$RUNNERS/current" ] || cur=     # symlink 在、指的目錄被刪了:當成沒有,重新下載
     if [ -n "$rwhy" ]; then
         echo "  runner:$rwhy"
     elif [ "$cur" = "$(runner_of "$ver")" ]; then
