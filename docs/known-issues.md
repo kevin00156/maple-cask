@@ -410,7 +410,7 @@ echo 'kernel.split_lock_mitigate = 0' | sudo tee /etc/sysctl.d/99-split-lock.con
 - 建不了 namespace(git clone 直接跑、AppArmor 規則沒載入、kernel < 5.6)就照原樣啟動,遊戲照樣能玩;開機超過 23.8 天時 `run.sh` 會警告,重開機就好。
 - 加入既有的 namespace 不需要 AppArmor 放行,任何同一個使用者的行程都能做。
 
-## VRAM:一個 client 約 1.6-2 GB;顯卡小又要同時跑別的遊戲,可以限制在 1 GB(選用,2026-11-15,MC-28)
+## VRAM:一個 client 約 1.6-2 GB;預設限制在 1 GB(2026-11-15 實測,MC-28;2026-12-04 改成預設,MC-31)
 
 楓之谷畫面走 **D3D11**(DXVK log 只有 `D3D11InternalCreateDevice`,沒建任何 D3D9 裝置),所以網路上常見的
 `d3d9.*` 設定(`d3d9.textureMemory` 只對 32 位元有效、`d3d9.maxAvailableMemory` 只改回報值)都沒作用。
@@ -429,21 +429,29 @@ echo 'kernel.split_lock_mitigate = 0' | sudo tee /etc/sysctl.d/99-split-lock.con
 - `dxvk.maxMemoryBudget` 是硬上限,超出的貼圖由 DXVK 搬到系統記憶體。楓之谷是 2D、GPU 很閒(實測 12-34% 使用率),
   所以**幀率感覺不出差別**,只有過圖偶爾慢一點。連用兩週沒有問題。
 
-**什麼時候值得開**:8 GB 以下的獨立顯卡,又會跟別的 3D 遊戲(或 AI 繪圖之類吃 VRAM 的程式)同時跑。
-實測上 VRAM 滿的時候 NVIDIA 驅動(595.99)會讓之後的配置直接失敗(`vkAllocateMemory` 回 `VK_ERROR_OUT_OF_DEVICE_MEMORY`、
-dmesg 出現 `Failed to allocate NVKMS memory`),不像 Windows 那樣換頁到系統記憶體;
-gamescope 遇到配置失敗會直接 abort,遊戲跟著被關掉(MC-26)。這個上限只管遊戲裡的 DXVK,管不到 gamescope 自己。
+**為什麼預設開**:實測上 VRAM 滿的時候 NVIDIA 驅動(595.99)會讓之後的配置直接失敗(`vkAllocateMemory` 回
+`VK_ERROR_OUT_OF_DEVICE_MEMORY`、dmesg 出現 `Failed to allocate NVKMS memory`),不像 Windows 那樣換頁到系統記憶體;
+gamescope 遇到配置失敗會直接 abort,遊戲跟著被關掉(MC-26)。多開(每組 1.6-2 GB)或同時開別的 3D 遊戲、AI 繪圖時最容易撞到,
+而撞到之前不會有任何徵兆,所以做成預設、不等使用者自己發現。這個上限只管遊戲裡的 DXVK,管不到 gamescope 自己。
+維護者用 1 GB 連續玩了幾週(包括一次加入新職業的大改版),沒有遇到問題。
 
-**怎麼開**:`~/.config/maplestory-tw/env.sh` 加一行,下次開遊戲生效:
+**不同顯卡**(依 DXVK 原始碼 `dxvk_memory.cpp`:超出預算時讓配置改走系統記憶體、主動搬貼圖,只在 `deviceType == DISCRETE_GPU` 且不是 UMA 的裝置上做):
+
+| 顯卡 | 上限有沒有作用 | 說明 |
+|---|---|---|
+| NVIDIA 獨顯 | 有 | 實測如上。這是做成預設的原因 |
+| AMD / Intel 獨顯 | 有(沒實測) | 同一段程式。amdgpu / i915 / xe 驅動 VRAM 不夠時會自己把資料搬到系統記憶體,不會像 NVIDIA 那樣配置失敗,所以收益只剩「空出 VRAM 給別的程式」 |
+| 核顯(Intel、AMD APU、Steam Deck) | 幾乎沒有(沒實測) | 不會讓配置失敗、不會搬貼圖;只會讓 DXVK 比較早釋放空著的記憶體區塊。顯示記憶體本來就是系統記憶體,沒有東西可以「省」 |
+
+**代價**:DXVK 文件把這個選項標成除錯用,警告「效能會嚴重下降」;2D 的楓之谷不受影響,但 VRAM 很大的人只會白白多一點過圖延遲,
+而且搬出去的貼圖會多吃系統記憶體(實測約 670 MB / 組;遊戲本身已經吃 7 GB 左右,16 GB 的機器多開時要留意)。
+
+**怎麼關**:`~/.config/maplestory-tw/env.sh` 加一行,下次開遊戲生效(DXVK 先讀 dxvk.conf、再讀 `DXVK_CONFIG`,後者蓋過前者;0 = 不設上限):
 ```bash
-export DXVK_CONFIG="dxvk.maxMemoryBudget = 1024"
+export DXVK_CONFIG="dxvk.maxMemoryBudget = 0"
 ```
-(要看實際用量就改成 `"dxvk.maxMemoryBudget = 1024; dxvk.hud = memory"`,畫面左上角會顯示。)
-
-**為什麼不是預設**:DXVK 文件把這個選項標成除錯用,警告「效能會嚴重下降」。2D 的楓之谷剛好不受影響,
-但 VRAM 夠大的人只會白白多一點過圖延遲,系統記憶體少的機器還要多吃幾百 MB RAM(遊戲本身已經吃 7 GB 左右)。
-AMD / Intel 獨顯沒測過;內顯(包括 Steam Deck)上 DXVK 不執行這個限制,設了也沒差別。
-不設的話,DXVK 也會在驅動回報的預算不夠時自己把少用的貼圖搬出去,只是要等到超過預算才動作。
+改成別的數字(MB)就是換上限。要看實際用量就加上 HUD:`"dxvk.maxMemoryBudget = 1024; dxvk.hud = memory"`,畫面左上角會顯示。
+自己指定了 `DXVK_CONFIG_FILE` 的人用的是自己那份,不吃 repo 的 dxvk.conf,要的話自己加 `dxvk.maxMemoryBudget = 1024`。
 
 ## 取得帳號 sid 與 OTP
 遊戲登入表單的「帳號」要填 beanfun 的遊戲帳號 **sid**(`T9…` 那串),不是帳號名稱。

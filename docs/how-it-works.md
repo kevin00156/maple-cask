@@ -55,6 +55,7 @@ NGS 照樣跑它所有的檢查,只是拿到它要的那個模組。這段程式
 - `d3d11 / d3d10core / dxgi / d3d9` 用 DXVK(64 與 32 位元都放,NGS 那側是 32 位元);`d3d12 / d3d12core` 用 vkd3d-proton。
 - `dxvk.conf`:`dxgi.hideNvidiaGpu = False`、`dxgi.nvapiHack = False`。NGS 會蒐集硬體資訊,
   DXVK 預設假裝成 AMD 卡,對反作弊來說「一張不存在的卡」很可疑。在 AMD 卡上這兩個設定無作用。
+  另有 `dxvk.maxMemoryBudget = 1024`(VRAM 上限 1 GB,只在獨顯上生效),理由見 known-issues「VRAM」。
 - **NxOverlay**(`DwarfAxe.exe`,遊戲內嵌的 CEF 瀏覽器)用 D3D11 共享材質跟遊戲本體交換畫面,
   需要 `VK_KHR_external_memory_win32`。**上游 wine 與 CrossOver 樹都沒有實作它,只有 Valve 的 wine 有**
   (為 DXVK 共享材質做的)。
