@@ -61,13 +61,21 @@ jobs:
           build/build-wine.sh
           cd "$BUILD_DIR" && sha256sum maplestory-tw-wine-*.tar.xz > SHA256SUMS
 
+      # Windows 原生版(tools/windows/install.ps1)從 Release 下載這份,不必在使用者的電腦上裝 mingw。
+      # 建置指令同 tools/mapletype.c 檔頭;sha 併進同一份 SHA256SUMS(mirror.yml 整份驗,maple-update 只 grep runner 那行)
+      - name: mapletype.exe(Windows 原生用)
+        run: |
+          x86_64-w64-mingw32-gcc -O2 -municode -fexec-charset=UTF-8 -o "${{ runner.temp }}/build/mapletype.exe" tools/mapletype.c
+          cd "${{ runner.temp }}/build" && sha256sum mapletype.exe >> SHA256SUMS
+
       - name: 發 Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            "${{ runner.temp }}"/build/maplestory-tw-wine-*.tar.xz "${{ runner.temp }}"/build/SHA256SUMS
+            "${{ runner.temp }}"/build/maplestory-tw-wine-*.tar.xz "${{ runner.temp }}"/build/SHA256SUMS \
+            "${{ runner.temp }}"/build/mapletype.exe
 
       - name: 上傳 artifact(手動觸發)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -77,6 +85,7 @@ jobs:
           path: |
             ${{ runner.temp }}/build/maplestory-tw-wine-*.tar.xz
             ${{ runner.temp }}/build/SHA256SUMS
+            ${{ runner.temp }}/build/mapletype.exe
 
   # 跟 build 平行:幾十秒就打完,冒煙測試不必等 wine build 幾個小時
   build-deb:

@@ -1,0 +1,51 @@
+# Windows 原生(tools/windows、tools/maple_win.py)的檢查:在真的 Windows 上跑平台層測試,
+# 包括 DPAPI、認證管理員、Job Object,以及真的開 Edge / Chrome 走 --remote-debugging-io-pipes(只開 about:blank,不連網站)。
+# 順便編 mapletype.exe 確認編得過(發版時附上 Release 的那份在 release.yml)。
+name: windows
+
+on:
+  push:
+    paths: ['tools/**', 'build/CMSDL_*', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['tools/**', 'build/CMSDL_*', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 依賴(與 install.ps1 同一份)
+        run: python -m pip install requests cryptography
+
+      - name: 平台層測試
+        working-directory: tools/tests
+        run: python -m unittest -v test_windows
+
+      - name: PowerShell 語法(Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          foreach ($f in 'tools\windows\maple.ps1', 'tools\windows\install.ps1') {
+            $t = $null; $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$t, [ref]$e)
+            if ($e) { $e | ForEach-Object { Write-Error "$f $($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+          }
+
+      - name: 編 mapletype.exe
+        shell: bash
+        working-directory: tools
+        run: gcc -O2 -Wall -municode -fexec-charset=UTF-8 -o mapletype.exe mapletype.c
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mapletype-windows
+          path: tools/mapletype.exe

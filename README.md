@@ -57,6 +57,9 @@ sudo apt update && sudo apt install maple-cask
 
 Arch 系、其他發行版(含 Ubuntu 24.04)、或要自己編 wine:[docs/install.md](docs/install.md)。
 
+**Windows**:同一份 repo 也能在 Windows 原生跑(遊戲直接跑在 Windows 上,其餘體驗一樣:打 `maple` 就更新、開遊戲、自動登入,專用 passkey 免掃 QR)。
+見 [docs/windows.md](docs/windows.md)。
+
 **從 git clone 換成套件**:裝好套件後 `rm ~/.local/bin/maple` 就好;設定、runner、prefix、遊戲都沿用。
 
 ## 使用
@@ -82,6 +85,7 @@ maple help                # 全部指令
 - [docs/known-issues.md](docs/known-issues.md) —— 已知問題、多開、字型、輸入法、解析度
 - [docs/how-it-works.md](docs/how-it-works.md) —— 每個設定背後的理由
 - [docs/building.md](docs/building.md) —— 自己 build、發版、檔案放哪
+- [docs/windows.md](docs/windows.md) —— Windows 原生:安裝、專用 passkey、跟 Linux 的對照
 - [patches/README.md](patches/README.md) —— 每個 wine patch 做什麼、要不要送上游
 
 ## 授權
@@ -107,4 +111,4 @@ LGPL-2.1-or-later(與 wine 相同)。patch 是對 wine 的修改,本來就必須
   流程摸清楚。本專案是照其協定行為重寫,未複製原始碼。該專案本身未附授權條款,
   若原作者對此處的引用方式有任何意見,歡迎開 issue。
 - 遊戲下載與更新用 [HikariCalyx/cmsdl](https://github.com/HikariCalyx/cmsdl)(MIT)的 release 執行檔,
-  版本與 sha256 釘在 `build/CMSDL_VERSION`、`build/CMSDL_SHA256`。感謝作者與做逆向工程的 @Deneo。
+  版本與 sha256 釘在 `build/CMSDL_VERSION`、`build/CMSDL_SHA256`(Windows 版:`build/CMSDL_SHA256_WINDOWS`)。感謝作者與做逆向工程的 @Deneo。

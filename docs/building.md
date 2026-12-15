@@ -57,7 +57,8 @@ repo 只放腳本、patch、文件;大檔預設在 `~/.local/share/maplestory-tw
 ~/.local/share/maplestory-tw/build/       build/build-wine.sh 的 build 目錄(out/ = wine runner)
 ~/.local/share/maplestory-tw/gamescope/   build/build-gamescope.sh 的安裝目錄
 ~/.local/share/maplestory-tw/instances/   多開的第 2~9 組(maple -N setup)
-~/.local/share/maplestory-tw/cmsdl/       maple update 下載的 cmsdl(版本見 build/CMSDL_VERSION),下載 / 更新遊戲用
+~/.local/share/maplestory-tw/cmsdl/       maple update 下載的 cmsdl(版本見 build/CMSDL_VERSION),下載 / 更新遊戲用。
+                                          換 CMSDL_VERSION 時兩個 sha 都要換:CMSDL_SHA256(Linux 版)與 CMSDL_SHA256_WINDOWS(Windows 版)
 ~/.config/maplestory-tw/env.sh            WINE_ROOT / WINEPREFIX / GAME_DIR / FONTS_DIR(第一次 maple 從 env.example 產生)
 $GAME_DIR/.maple-cask-owned               這份遊戲是 maple install 下載的(maple uninstall 才會問要不要刪)
 ~/.cache/maplestory-tw/                   每次開遊戲的 log

@@ -72,6 +72,12 @@
  * --click 永遠是「動手之前先點這裡一下」。--login 要跳到第二欄(密碼)用 --field2,
  * 不給就送 Tab。兩件事不同語意,所以是兩個旗標。
  *
+ * --foreground  原生 Windows 用(maple-login 在 Windows 才加,wine 底下不要加,理由見 input_key() 上方)。
+ *           原生 Windows 沒有 gamescope 那種「遊戲永遠有焦點」:SendInput 只進前景視窗,遊戲不在前景時
+ *           Ctrl+A / Tab / Enter 會打進別的程式。所以動手前先把遊戲叫到前景(Beanfun 的 auto_paste 也是這樣),
+ *           叫不到就整個不做(回 4);途中前景換人就立刻停手(回 5)。wine 才有的 dinput unacquire 問題
+ *           原生 Windows 沒有:遊戲在 WM_ACTIVATE 會自己重新 Acquire。
+ *
  * --submit(送 Enter)預設關閉。表單只能送一次,送錯要整個重開遊戲 ——
  * 所以探測階段永遠不要按:帳號欄是明文、密碼欄數點點,字對不對看得出來。
  */
@@ -105,6 +111,7 @@ static int mode = MODE_CHAR, gap = 0, hold = 40;
 #define KMOD_ALT   4
 static const wchar_t *match = L"MapleStory";
 static HWND found;
+static HWND fg_guard;   /* --foreground:每次 SendInput 前確認前景還是遊戲 */
 
 /* 寬字串轉 UTF-8 再 printf。不用 wprintf —— wine 的 msvcrt 寬字元輸出到 Unix 終端會亂 */
 static const char *u8(const wchar_t *w)
@@ -150,6 +157,12 @@ static int is_extended(int vk)
 static void input_key(int vk, int up)
 {
     INPUT in = {0};
+    if (fg_guard && GetForegroundWindow() != fg_guard)
+    {
+        printf("前景已經不是遊戲,停手(不把按鍵送進別的視窗)。點回遊戲後 maple login 再來一次\n");
+        fflush(stdout);
+        ExitProcess(5);
+    }
     in.type = INPUT_KEYBOARD;
     in.ki.wVk = vk;
     in.ki.wScan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
@@ -378,7 +391,7 @@ static int parse_key(const wchar_t *spec, int *mods, int *vk)
 
 int wmain(int argc, wchar_t **argv)
 {
-    int i, probe = 0, login = 0, submit = 0, wait_ms = 0, clear = 0, key = 0;
+    int i, probe = 0, login = 0, submit = 0, wait_ms = 0, clear = 0, key = 0, foreground = 0;
     int key_mods = 0;       /* --key CTRL+A 的修飾鍵 */
     int cx = -1, cy = 0;    /* --click:動手之前先點一下 */
     int fx = -1, fy = 0;    /* --field2:--login 時跳到第二欄的點法(不給就送 Tab) */
@@ -395,6 +408,7 @@ int wmain(int argc, wchar_t **argv)
         if      (!wcscmp(a, L"--probe"))  probe = 1;
         else if (!wcscmp(a, L"--login"))  login = 1;
         else if (!wcscmp(a, L"--submit")) submit = 1;
+        else if (!wcscmp(a, L"--foreground")) foreground = 1;
         else if (!wcscmp(a, L"--hwnd")  && more) h = (HWND)(ULONG_PTR)wcstoull(argv[++i], NULL, 0);
         else if (!wcscmp(a, L"--find")  && more) match = argv[++i];
         else if (!wcscmp(a, L"--text")  && more) text = argv[++i];
@@ -439,6 +453,22 @@ int wmain(int argc, wchar_t **argv)
         if (!(h = find_target(wait_ms)))
         { printf("找不到目標視窗(等了 %d ms)。先跑 --probe 看看。\n", wait_ms); return 3; }
         printf("目標:%p\n", h);
+    }
+
+    if (foreground)
+    {
+        if (GetForegroundWindow() != h)
+        {
+            if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+            Sleep(150);
+        }
+        if (GetForegroundWindow() != h)
+        {
+            printf("遊戲視窗不在前景,Windows 也不讓這支工具把它叫到前景。點一下遊戲視窗再 maple login\n");
+            return 4;
+        }
+        fg_guard = h;
     }
 
     if (cx >= 0) { send_click(h, cx, cy); Sleep(120); }

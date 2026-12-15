@@ -156,6 +156,16 @@ def prefs_path() -> str:
     return os.path.join(config_dir(), "prefs.json" if n in ("", "1") else f"prefs-{n}.json")
 
 
+def write_session_file(path: str, data: dict) -> None:
+    """session 檔落地。Linux:tmpfs 上的 0600 JSON;Windows 換成 DPAPI 加密(見檔尾)。"""
+    write_json(path, data)
+
+
+def read_session_file(path: str) -> dict:
+    with open(path) as f:
+        return json.load(f)
+
+
 def write_json(path: str, data: dict) -> None:
     """原子換檔寫 JSON(0600)。
 
@@ -175,7 +185,7 @@ def write_json(path: str, data: dict) -> None:
 
 
 def save_session(login: Login) -> None:
-    write_json(session_path(), {
+    write_session_file(session_path(), {
         "web_token": login.web_token,
         "saved_at": time.time(),
         # domain/path 要一起存 —— bfotp.bfwebtoken() 會挑 portal host 看得到的那一份
@@ -192,8 +202,7 @@ def load_session() -> Login:
     if not os.path.exists(path):
         raise bfotp.BFError("沒有存好的 session")
     try:
-        with open(path) as f:
-            data = json.load(f)
+        data = read_session_file(path)
         cookies = data["cookies"]
         web_token = data["web_token"]
     except (ValueError, KeyError, OSError) as exc:
@@ -810,6 +819,15 @@ def game_screenshot(pid: str) -> bytes | None:
     return None
 
 
+def is_game_exe(pid: str) -> bool:
+    """BlackCipher 之類也 map 了遊戲目錄,但不是它。"""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"MapleStory.exe" in f.read()
+    except OSError:
+        return False
+
+
 def alive(pid: int) -> bool:
     """行程還在(殭屍不算:gamescope 死了、父行程還沒收屍時 /proc 還在)。"""
     try:
@@ -838,11 +856,7 @@ def wait_for_login_screen(timeout_sec: int, watch_pid: int = 0) -> bool:
             print("  遊戲已經結束,沒等到登入表單", flush=True)
             return False
         for pid in game_pids():
-            try:
-                with open(f"/proc/{pid}/cmdline", "rb") as f:
-                    if b"MapleStory.exe" not in f.read():
-                        continue   # BlackCipher 之類也 map 了遊戲目錄,但不是它
-            except OSError:
+            if not is_game_exe(pid):
                 continue
             if not has_https(pid):
                 continue
@@ -1237,6 +1251,81 @@ def cmd_keepalive(args) -> int:
     keepalive_ensure()  # timer 自己跑時早就在了;手動跑就是「我要保活」的意思
     print(f"session 還活著,{len(login.accounts)} 個遊戲帳號")
     return 0
+
+
+# -----------------------------------------------------------------------------
+# Windows 原生
+# -----------------------------------------------------------------------------
+#
+# 流程(session → passkey → QR、選帳號、等表單、鑄 OTP、自動輸入、恢復規則)一行不分叉,
+# 只把上面那些碰作業系統的函式換成 maple_win 的同名實作。對照表在 tools/maple_win.py 檔頭。
+
+if os.name == "nt":
+    import maple_win as W  # noqa: E402
+
+    W.console_setup()
+    load_env = W.load_env
+    runtime_dir = W.runtime_dir
+    config_dir = W.config_dir
+    write_session_file = W.write_session_file
+    read_session_file = W.read_session_file
+    open_image = W.open_image
+    to_clipboard = W.to_clipboard
+    notify = W.notify
+    game_pids = W.game_pids
+    is_game_exe = W.is_game_exe
+    has_https = W.has_https
+    game_screenshot = W.game_screenshot
+    alive = W.alive
+
+    def session_path() -> str:
+        """同 Linux,另外:上一次開機留下的 session 先刪掉(= tmpfs 重開機清空)。"""
+        override = os.environ.get("MAPLE_SESSION_FILE")
+        path = override if override else os.path.join(runtime_dir(), "session.json")
+        W.drop_if_rebooted(path)
+        return path
+
+    def mapletype_cmd() -> list[str]:
+        # 原生 Windows 的 SendInput 只進前景視窗:--foreground 先把遊戲叫到前景,
+        # 打字途中前景換人就立刻停手(Ctrl+A / Enter 不會打進別的程式)。見 mapletype.c 的 --foreground
+        return [MAPLETYPE, "--foreground"]
+
+    def env_problem() -> str | None:
+        if os.environ.get("GAME_DIR"):
+            return None
+        return ("沒設 GAME_DIR。在終端機跑 maple 會問遊戲目錄並產生設定檔 "
+                f"{W.env_file()}")
+
+    def wine_ready() -> str | None:
+        return env_problem() or W.mapletype_problem(MAPLETYPE)
+
+    def check_run_env() -> str | None:
+        return "Windows 上不用 --run:直接打 maple(先開遊戲、等登入表單、再鑄 OTP 打進去)"
+
+    def keepalive_install() -> bool:
+        return W.keepalive_install(os.path.abspath(__file__), KEEPALIVE_MINUTES)
+
+    def keepalive_ensure() -> None:
+        state = W.keepalive_installed_for(os.path.abspath(__file__))
+        if state:
+            return
+        if keepalive_install():
+            if state is False:
+                print(f"保活改由這份 maple-login 執行:{os.path.abspath(__file__)}")
+            else:
+                print(f"保活已啟動:每 {KEEPALIVE_MINUTES} 分鐘戳一次 session(工作排程器「{W.TASK}」)。")
+                print("  (停掉:maple forget)")
+
+    keepalive_remove = W.keepalive_remove
+
+    def keepalive_state() -> str:
+        state = W.keepalive_installed_for(os.path.abspath(__file__))
+        if state is None:
+            return "保活沒裝(跑一次 maple 就會自動裝)"
+        result = W.keepalive_last_result()
+        if result not in (None, 0, 0x41303, 0x41301):   # 0x41303 還沒跑過、0x41301 正在跑
+            return f"保活的排程在,但上一次戳失敗了(結束碼 {result});工作排程器裡看「{W.TASK}」"
+        return f"保活跑著,每 {KEEPALIVE_MINUTES} 分鐘戳一次(工作排程器「{W.TASK}」)"
 
 
 COMMANDS = {"otp": cmd_otp, "login": cmd_login, "status": cmd_status,

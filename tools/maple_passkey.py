@@ -5,7 +5,6 @@ Only our Chromium child uses CDP (fd3/fd4, NUL JSON). No TCP debug port.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import math
 import os
@@ -20,9 +19,15 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+try:
+    import fcntl
+except ImportError:  # Windows:鎖改走 maple_win.lock_nb(見檔尾)
+    fcntl = None
+
 ATTRS = ['service', 'maple-login', 'account', 'gamapass']
 RP = 'accounts.gamania.com'
 FIELDS = ('credentialId', 'rpId', 'privateKey', 'userHandle', 'signCount')
+STORE_NAME = 'Secret Service'  # 給使用者看的「存在哪」;Windows 是認證管理員
 OPTIONS = dict(protocol='ctap2', transport='internal', hasResidentKey=True,
                hasUserVerification=True, isUserVerified=True, automaticPresenceSimulation=True)
 
@@ -102,14 +107,19 @@ def secret(action, value=None):
         if secret('lookup') != value:
             raise PasskeyError('keyring 保存驗證失敗')
         return None
+    return parse_credential(r.stdout)
+
+
+def parse_credential(raw):
+    """keyring 讀回來的 JSON → 只留 FIELDS、驗過格式。Linux 與 Windows 共用。"""
     try:
-        c = json.loads(r.stdout)
+        c = json.loads(raw)
         if not all(c.get(k) for k in FIELDS[:-1]) or c['rpId'] != RP:
             raise ValueError()
         if type(c['signCount']) is not int or c['signCount'] < 0:
             raise ValueError()
         return {k: c[k] for k in FIELDS}
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         raise PasskeyError('keyring 憑證格式無效') from None
 
 
@@ -302,6 +312,10 @@ def browser(runtime, visible=False):
                             os.close(fd)
 
 
+def lock_nb(fd):
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 class CredentialLock:
     """Persistent nonsecret state; one lock spans credential read/assert/save.
 
@@ -315,7 +329,7 @@ class CredentialLock:
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.fd = os.open(self.directory/'passkey.lock', os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_nb(self.fd)
             path = self.directory/'passkey-state.json'
             self.state = json.loads(path.read_text()) if path.exists() else dict(dirty=False)
             # Legacy count/last are inert: validate only credential safety state.
@@ -697,7 +711,22 @@ def setup(bfotp, directory, runtime, timeout=900):
                     if c.get('rpId') == RP:
                         secret('store', {k: c[k] for k in FIELDS})
                         gate.state['dirty'] = False; gate.save()
-                        print('專用 passkey 已存入 Secret Service。')
+                        print(f'專用 passkey 已存入 {STORE_NAME}。')
                         return
                 time.sleep(.3)
             raise PasskeyError('註冊逾時；未保存憑證')
+
+
+# Windows 原生:只換掉跟作業系統有關的零件(keyring、瀏覽器、CDP pipe、鎖),上面的登入流程一行不變。
+# 對照表在 maple_win.py 檔頭。測試照樣可以 patch 這些模組屬性。
+if os.name == 'nt':
+    import maple_win as _win
+    keyring_available = _win.keyring_available
+    keyring_store_ready = _win.keyring_store_ready
+    secret = _win.secret
+    browser_executable = _win.browser_executable
+    browser = _win.browser
+    Pipe = _win.Pipe
+    stop_child = _win.stop_child
+    lock_nb = _win.lock_nb
+    STORE_NAME = 'Windows 認證管理員'
