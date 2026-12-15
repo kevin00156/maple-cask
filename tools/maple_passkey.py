@@ -388,6 +388,17 @@ class Pages:
             self.attached[t['targetId']] = (sid, auth)
         return targets
 
+    def first(self, timeout=10):
+        """瀏覽器回應 CDP 時第一個分頁不一定建好了(Windows 上實測 12 次有 5 次還沒):等它出現。"""
+        end = time.monotonic() + timeout
+        while True:
+            for t in self.refresh():
+                if t['targetId'] in self.attached:
+                    return self.attached[t['targetId']][0]
+            if time.monotonic() >= end:
+                raise PasskeyError('瀏覽器沒有開出分頁')
+            time.sleep(.05)
+
     def activate(self, sid):
         """Move the sole assertion-capable credential, never clone counters.
 
@@ -580,8 +591,7 @@ def _login(bfotp, directory, runtime, timeout, diag):
             raise PasskeyUnavailable('沒有專用 passkey')
         with browser(runtime) as cdp:
             pages = Pages(cdp, cred)
-            targets = pages.refresh()
-            sid = pages.attached[next(t['targetId'] for t in targets if t['type']=='page')][0]
+            sid = pages.first()
             gate.state['dirty'] = True; gate.save()
             session = None
             try:
@@ -701,8 +711,7 @@ def setup(bfotp, directory, runtime, timeout=900):
         print('請在新視窗自行登入、處理確認/CAPTCHA，並新增一把 maple-login 專用 passkey。不要選 Bitwarden。')
         with browser(runtime, visible=True) as cdp:
             pages = Pages(cdp)
-            targets = pages.refresh()
-            sid = pages.attached[next(t['targetId'] for t in targets if t['type']=='page')][0]
+            sid = pages.first()
             cdp.call('Page.navigate', dict(url=bfotp.PORTAL_BASE+'beanfun_block/bflogin/default.aspx?service=999999_T0'), sid)
             end = time.monotonic()+timeout
             while time.monotonic() < end:

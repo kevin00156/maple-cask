@@ -91,6 +91,7 @@ function Import-Env {
 
 # ---------------------------------------------------------------- 遊戲行程
 function Get-GameProcesses {
+    if (-not $env:GAME_DIR) { return }
     $dir = [IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd('\') + '\'
     Get-Process -ErrorAction SilentlyContinue | Where-Object {
         try { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
@@ -279,7 +280,8 @@ switch -Regex ($cmd) {
             ForEach-Object -Begin { $on = $true } -Process { if ($_ -eq '#>') { $on = $false }; if ($on) { $_ } }
         exit 0
     }
-    '^update$'    { Update-Scripts }
+    # 更新前要看遊戲在不在跑,得先有 GAME_DIR;還沒設定過就沒有遊戲可查
+    '^update$'    { if ($env:GAME_DIR -or (Test-Path $EnvFile)) { Import-Env }; Update-Scripts }
     '^uninstall$' { Remove-All; exit 0 }
     '^fetch$'     { Install-Cmsdl; exit 0 }   # 取得 build/CMSDL_VERSION 那版 cmsdl(install.ps1 / update 用)
 }

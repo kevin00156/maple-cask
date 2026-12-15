@@ -1151,9 +1151,9 @@ def fresh_login(args, *, passkey_only=False) -> Login:
             print(f'passkey：{exc}；尚未嘗試登入，改用一次 QR。', file=sys.stderr)
         except maple_passkey.PasskeyError:
             raise  # 真正登入失敗/使用者操作邊界：不重試、不自動 QR。
-        except Exception:
+        except Exception as exc:
             raise maple_passkey.PasskeyError(
-                'passkey 未完成；本次停止，不重試或改用 QR（不輸出底層錯誤）。') from None
+                f'passkey 未完成({type(exc).__name__})；本次停止，不重試或改用 QR（不輸出底層錯誤內容）。') from None
         else:
             login = Login(s, token, accounts)
             try:
@@ -1180,8 +1180,9 @@ def cmd_passkey_setup(args) -> int:
         maple_passkey.setup(bfotp, config_dir(), runtime_dir())
     except maple_passkey.PasskeyError as exc:
         return die(f'passkey-setup：{exc}。未刪除原 session/憑證。')
-    except Exception:
-        return die('passkey 註冊/保存未完成；請確認依賴、解鎖 keyring 與網站確認。未刪除原 session/憑證。')
+    except Exception as exc:
+        # 只印型別,不印內容:例外訊息可能帶到憑證
+        return die(f'passkey 註冊/保存未完成({type(exc).__name__})；請確認依賴、解鎖 keyring 與網站確認。未刪除原 session/憑證。')
     return 0
 
 

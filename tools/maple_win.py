@@ -892,6 +892,11 @@ def console_setup() -> None:
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    # 縮放不是 100% 時,沒宣告 DPI aware 的行程量到的是縮小過的視窗,PrintWindow 只截到左上角,表單永遠判不到
+    with contextlib.suppress(OSError, AttributeError):
+        u32 = _dll("user32")
+        u32.SetProcessDpiAwarenessContext.argtypes = [wintypes.HANDLE]
+        u32.SetProcessDpiAwarenessContext(wintypes.HANDLE(-4))   # PER_MONITOR_AWARE_V2
     with contextlib.suppress(OSError, AttributeError):
         k32 = _dll("kernel32")
         k32.GetStdHandle.restype = wintypes.HANDLE
