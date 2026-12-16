@@ -40,8 +40,7 @@ class UserNoCooldownTests(unittest.TestCase):
             self.assertIsInstance(result, tuple)
             self.assertEqual(cdp.releases, 2)
             self.assertTrue(any(r.get('navigation_confirmed') for r in records))
-            self.assertEqual(records[-1], dict(saved=True, assertions=1))
-            self.assertFalse(helper.last_dirty)
+            self.assertEqual(records[-1], dict(assertions=1))
             self.assertEqual(helper.store_calls, 1)
             self.assertTrue(all(delay <= .3 for delay in helper.sleep_calls))
 
@@ -55,7 +54,7 @@ class UserNoCooldownTests(unittest.TestCase):
                 self.assertEqual(qr.call_count, 4); sleep.assert_not_called()
             self.assertEqual(json.loads(path.read_text()), state)
 
-    def test_setup_count3_reaches_navigation_and_preserves_legacy_fields(self):
+    def test_setup_count3_reaches_navigation_and_leaves_legacy_file(self):
         with tempfile.TemporaryDirectory() as d:
             state = self.legacy(dirty=True)
             path = Path(d, 'passkey-state.json'); path.write_text(json.dumps(state))
@@ -66,36 +65,54 @@ class UserNoCooldownTests(unittest.TestCase):
                 p.setup(Mock(PORTAL_BASE='https://invalid/'), d, '/unused')
                 sleep.assert_not_called()
             self.assertTrue(any(c.args[0] == 'Page.navigate' for c in cdp.call.call_args_list))
-            self.assertEqual(json.loads(path.read_text()), dict(state, dirty=False))
+            self.assertEqual(json.loads(path.read_text()), state)
 
-    def test_legacy_fields_are_not_validated(self):
-        for fields in ({}, dict(count='obsolete', last=None), dict(count=900, last={})):
-            with self.subTest(fields=fields), tempfile.TemporaryDirectory() as d:
-                state = dict(fields, dirty=False)
-                Path(d, 'passkey-state.json').write_text(json.dumps(state))
-                with p.Gate(d) as lock:
-                    self.assertEqual(lock.state, state)
+    def test_legacy_state_file_never_blocks(self):
+        # 第一筆是 2026-12-16 實際把人鎖在外面的檔案。
+        for text in ('{"count": 3, "last": 1790871581.9077392, "dirty": true}', '{}', '[]', 'null', '{broken'):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as d:
+                Path(d, 'passkey-state.json').write_text(text)
+                with patch.object(p, 'secret', return_value=CRED.copy()), patch.object(p, 'browser', side_effect=p.PasskeyError('reached browser')):
+                    with self.assertRaisesRegex(p.PasskeyError, 'reached browser'):
+                        p.login(Mock(), d, '/unused', diagnostic=lambda record: None)
+                with patch.object(cli, 'config_dir', return_value=d), patch.object(cli, '_qr_login', return_value='qr'):
+                    self.assertEqual(cli.qr_login(10), 'qr')
 
-    def test_dirty_still_stops_login_before_keyring_or_browser(self):
-        with tempfile.TemporaryDirectory() as d:
-            Path(d, 'passkey-state.json').write_text(json.dumps(self.legacy(dirty=True)))
-            with patch.object(p, 'secret') as secret, patch.object(p, 'browser') as browser:
-                with self.assertRaisesRegex(p.PasskeyError, 'signCount'):
-                    p.login(Mock(), d, '/unused')
-                secret.assert_not_called(); browser.assert_not_called()
+    def test_every_run_can_retry_and_never_reuses_a_count(self):
+        # 不管上一次怎麼結束(逾時、Ctrl-C、瀏覽器死掉),下一次都能登入,而且計數一定更大。
+        keyring = CRED.copy()
+        def secret(action, value=None):
+            if action == 'store': keyring.update(value)
+            else: return keyring.copy()
+        seen = [CRED['signCount']]
+        class Counting(flow.FakeCDP):
+            def call(self, method, params=None, sid=None):
+                if method == 'WebAuthn.addCredential':
+                    start = params['credential']['signCount']
+                    assert start > seen[-1], (start, seen)
+                    seen.append(start + 2)  # 最多點兩次 Passkey
+                result = super().call(method, params, sid)
+                if method == 'Runtime.evaluate' and params['expression'] == p.CLICK_PASS and self.end:
+                    raise self.end
+                return result
+        with tempfile.TemporaryDirectory() as d, patch.object(p, 'secret', side_effect=secret), patch.object(p.time, 'sleep'):
+            for end in (KeyboardInterrupt(), p.PasskeyError('瀏覽器 pipe 已關閉'), None):
+                hosts = ['other', 'login.beanfun.com', p.RP] + ([] if end else ['tw.beanfun.com'])
+                cdp = Counting(hosts); cdp.end = end
+                api = Mock(PORTAL_BASE='https://tw.beanfun.com/')
+                with patch.object(p, 'browser', return_value=contextlib.nullcontext(cdp)):
+                    run = lambda: p.login(api, d, '/unused', timeout=5, diagnostic=lambda record: None)
+                    if end:
+                        with self.assertRaises(type(end)): run()
+                    else:
+                        self.assertEqual(len(run()), 3)
+        self.assertEqual(len(seen), 4)
 
     def test_held_credential_lock_still_rejects_qr(self):
         # Existing subprocess lock test verifies cross-process flock; this checks
         # the QR callsite cannot run its service while the same lock is held.
         with tempfile.TemporaryDirectory() as d, p.Gate(d):
             with patch.object(cli, 'config_dir', return_value=d), patch.object(cli, '_qr_login') as qr:
-                with self.assertRaisesRegex(p.PasskeyError, '憑證忙碌'):
+                with self.assertRaisesRegex(p.PasskeyError, '正在使用憑證'):
                     cli.qr_login(10)
                 qr.assert_not_called()
-
-    def test_invalid_safety_state_fails_closed(self):
-        for text in ('{}', '{"dirty":0}', '[]', 'null', '{broken'):
-            with self.subTest(text=text), tempfile.TemporaryDirectory() as d:
-                Path(d, 'passkey-state.json').write_text(text)
-                with self.assertRaises(p.PasskeyError):
-                    with p.Gate(d): pass

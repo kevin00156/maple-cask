@@ -58,8 +58,6 @@ class FlowTests(unittest.TestCase):
                 stack.enter_context(patch.object(p.Pages, 'activate', side_effect=p.PasskeyError('fixture activate failure')))
             try: result = p.login(api, d, '/unused', timeout=timeout, diagnostic=diagnostic)
             except Exception as exc: result = str(exc)
-            self.last_dirty = json.loads(Path(d, 'passkey-state.json').read_text())['dirty']
-            self.lock_state = json.loads(Path(d, 'passkey-state.json').read_text())
             self.sleep_calls = [c.args[0] for c in sleep.call_args_list]
             self.store_calls = sum(c.args[0] == 'store' for c in keyring.call_args_list)
         return result, records
@@ -68,15 +66,13 @@ class FlowTests(unittest.TestCase):
     def failing_sink(record):
         raise OSError('fixture sink failure')
 
-    def test_saved_summary_sink_failure_keeps_success_and_clean_gate(self):
+    def test_summary_sink_failure_keeps_success(self):
         def sink(record):
-            if record.get('saved') is True:
+            if 'stage' not in record:
                 self.failing_sink(record)
         result, records = self.run_flow(FakeCDP(['other', 'login.beanfun.com', p.RP, 'tw.beanfun.com']), sink=sink)
         self.assertIsInstance(result, tuple)
         self.assertEqual(self.store_calls, 1)
-        self.assertFalse(self.last_dirty)
-        self.assertFalse(any(r.get('saved') is False for r in records))
 
     def test_all_sink_failures_do_not_change_success(self):
         cdp = FakeCDP(['other', 'login.beanfun.com', p.RP, 'tw.beanfun.com'])
@@ -84,20 +80,42 @@ class FlowTests(unittest.TestCase):
         self.assertIsInstance(result, tuple)
         self.assertTrue(any(r.get('pass_clicked') for r in records))
         self.assertEqual(self.store_calls, 1)
-        self.assertFalse(self.last_dirty)
 
-    def test_sink_failure_does_not_mask_actual_save_failure(self):
-        result, records = self.run_flow(FakeCDP(['other', p.RP]), save_error=True, sink=self.failing_sink)
-        self.assertIn('signCount 未能安全保存', result)
-        self.assertEqual(records[-1], dict(saved=False, assertions=0))
-        self.assertEqual(self.store_calls, 1)
-        self.assertTrue(self.last_dirty)
+    def test_save_failure_stops_before_any_browser_action(self):
+        cdp = FakeCDP(['other', p.RP])
+        result, records = self.run_flow(cdp, save_error=True, sink=self.failing_sink)
+        self.assertEqual(result, 'fixture failure')
+        self.assertEqual((cdp.calls, records), ([], []))
 
     def test_sink_failure_preserves_original_timeout(self):
         result, records = self.run_flow(FakeCDP(['other', p.RP]), sink=self.failing_sink)
         self.assertIn('stage=1', result)
-        self.assertEqual(records[-1], dict(saved=True, assertions=0))
-        self.assertFalse(self.last_dirty)
+        self.assertEqual(records[-1], dict(assertions=0))
+
+    def test_new_login_domain_is_entry(self):
+        # 2026-12-16:登入頁換網域,沒認得就一直不點、空等到逾時。
+        result, records = self.run_flow(FakeCDP(['other', 'login.games.gamania.com', p.RP, 'tw.beanfun.com']))
+        self.assertIsInstance(result, tuple)
+        self.assertTrue(any(r.get('gama_clicked') for r in records))
+        for host, kind in p.HOSTS.items():
+            self.assertEqual(p.host_class(host), kind)
+            self.assertIn(f'"{host}": "{kind}"', p.OBSERVE)
+
+    def test_ip_block_page_stops_at_once(self):
+        cdp = FakeCDP(['other', 'tw.games.gamania.com/TW/BlockIPMessage.htm'])
+        result, records = self.run_flow(cdp, timeout=10)
+        self.assertIn('鎖定了這個 IP', result)
+        self.assertEqual(sum(m == 'Target.getTargets' for m, _, _ in cdp.calls), 2)
+        self.assertFalse(p.ip_blocked('https://tw.games.gamania.com/'))
+
+    def test_first_waits_for_late_tab(self):
+        cdp = Mock(); tabs = iter([[], [], [dict(type='page', targetId='t')]])
+        cdp.call.side_effect = lambda m, *a: {'Target.getTargets': lambda: dict(targetInfos=next(tabs)),
+            'Target.attachToTarget': lambda: dict(sessionId='s'),
+            'WebAuthn.addVirtualAuthenticator': lambda: dict(authenticatorId='a')}.get(m, dict)()
+        with patch.object(p.time, 'sleep') as sleep:
+            self.assertEqual(p.Pages(cdp).first(), 's')
+        self.assertEqual(sleep.call_count, 2)
 
     def test_captcha_stops_before_click_attempt(self):
         cdp = FakeCDP(['other', 'login.beanfun.com'], captcha=True)
@@ -128,19 +146,13 @@ class FlowTests(unittest.TestCase):
         result, records = self.run_flow(FakeCDP(['other', p.RP]))
         self.assertIn('stage=1', result)
         self.assertTrue(any(r.get('pass_clicked') for r in records))
-        self.assertEqual(records[-1]['saved'], True)
         self.assertEqual(records[-1]['assertions'], 0)
         self.assertNotIn('fixture', str(records))
 
     def test_assertion_is_observed_and_saved(self):
         result, records = self.run_flow(FakeCDP(['other','login.beanfun.com',p.RP,'tw.beanfun.com'], assertion=True))
         self.assertIsInstance(result, tuple)
-        self.assertEqual(records[-1], dict(saved=True, assertions=1))
-
-    def test_save_failure_is_observed_and_stops(self):
-        result, records = self.run_flow(FakeCDP(['other',p.RP]), save_error=True)
-        self.assertIn('signCount 未能安全保存', result)
-        self.assertEqual(records[-1], dict(saved=False, assertions=0))
+        self.assertEqual(records[-1], dict(assertions=1))
 
     def test_true_click_without_navigation_stays_entry(self):
         cdp = FakeCDP(['other', 'login.beanfun.com'])
@@ -156,14 +168,12 @@ class FlowTests(unittest.TestCase):
         self.assertIn('stage=0', result)
         clicks = [v for m, v, _ in cdp.calls if m == 'Input.dispatchMouseEvent' and v['type'] == 'mousePressed']
         self.assertEqual(len(clicks), 2)
-        self.assertEqual(self.lock_state, dict(dirty=False))
         self.assertEqual(max(r.get('gama_attempts', 0) for r in records), 2)
 
     def test_return_to_entry_uses_observed_stage_and_counts_retry(self):
         cdp = FakeCDP(['other', 'login.beanfun.com', p.RP] + ['login.beanfun.com']*20 + [p.RP, 'tw.beanfun.com'])
         result, records = self.run_flow(cdp, timeout=10)
         self.assertIsInstance(result, tuple)
-        self.assertEqual(self.lock_state, dict(dirty=False))
         self.assertTrue(any(r.get('stage') == 0 and r.get('gama_attempts') == 2 for r in records))
 
     def test_readiness_arrives_late_before_first_action(self):
@@ -183,7 +193,6 @@ class FlowTests(unittest.TestCase):
         cdp = FakeCDP(['other', 'login.beanfun.com', p.RP, 'tw.beanfun.com'])
         result, records = self.run_flow(cdp, timeout=10)
         self.assertIsInstance(result, tuple)
-        self.assertEqual(self.lock_state, dict(dirty=False))
         self.assertEqual(sum(m == 'Input.dispatchMouseEvent' and v['type'] == 'mousePressed' for m, v, _ in cdp.calls), 1)
         self.assertTrue(any(r.get('navigation_confirmed') and r['stage'] == 1 for r in records))
 
@@ -257,15 +266,12 @@ class FlowTests(unittest.TestCase):
         result, records = self.run_flow(cdp, timeout=10, initial_state=state)
         self.assertIn('未確認導航', result)
         self.assertNotIn('限速', result)
-        self.assertEqual(self.lock_state, state)
         self.assertEqual(sum(m == 'Input.dispatchMouseEvent' and v['type'] == 'mousePressed' for m, v, _ in cdp.calls), 2)
-        self.assertFalse(self.last_dirty)
 
     def test_full_loop_success(self):
         result, records = self.run_flow(FakeCDP(['other','login.beanfun.com',p.RP,'tw.beanfun.com']))
         self.assertIsInstance(result, tuple)
         self.assertTrue(any(r.get('pass_clicked') for r in records))
-        self.assertTrue(records[-1]['saved'])
 
     def test_clicked_without_navigation_stays_at_rp(self):
         result, records = self.run_flow(FakeCDP(['other','login.beanfun.com',p.RP]))
@@ -405,7 +411,7 @@ if __name__ == '__main__': unittest.main()
 
 class SessionInterruptTests(unittest.TestCase):
     def test_unreturned_session_closed_on_interrupt(self):
-        for target in ('bfwebtoken', 'list_accounts', 'sync'):
+        for target in ('bfwebtoken', 'list_accounts'):
             for exception_type in (KeyboardInterrupt, SystemExit):
                 with self.subTest(target=target, exception=exception_type.__name__):
                     api = Mock(PORTAL_BASE='https://tw.beanfun.com/',
@@ -422,19 +428,12 @@ class SessionInterruptTests(unittest.TestCase):
                         stack.enter_context(patch.object(p, 'browser', return_value=contextlib.nullcontext(cdp)))
                         stack.enter_context(patch.object(p.time, 'monotonic', side_effect=lambda:next(clock)))
                         stack.enter_context(patch.object(p.time, 'sleep'))
-                        if target == 'sync':
-                            stack.enter_context(patch.object(p.Pages, 'sync', side_effect=interruption))
-                        else:
-                            getattr(api, target).side_effect = interruption
+                        getattr(api, target).side_effect = interruption
                         with self.assertRaises(exception_type) as caught:
                             p.login(api, directory, '/unused', timeout=2, diagnostic=lambda record:None)
                         self.assertIs(caught.exception, interruption)
                         api.new_session.assert_called_once(); session.close.assert_called_once()
-                        state = json.loads(Path(directory, 'passkey-state.json').read_text())
-                        self.assertNotIn('count', state)
-                        self.assertEqual(state['dirty'], target == 'sync')
-                        self.assertEqual(sum(c.args[0]=='store' for c in keyring.call_args_list),
-                                         0 if target == 'sync' else 1)
+                        self.assertEqual(sum(c.args[0]=='store' for c in keyring.call_args_list), 1)
 
 
 class QuietDiagnosticsTests(unittest.TestCase):

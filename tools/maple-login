@@ -474,7 +474,7 @@ def show_qr(png: bytes, deeplink: str) -> str:
 
 
 def qr_login(timeout: int) -> Login:
-    # QR 與 passkey 共用憑證互斥鎖；不套用本機冷卻或 passkey dirty 拒絕。
+    # QR 與 passkey 共用憑證互斥鎖；只防同時執行，不看上次成敗。
     with maple_passkey.CredentialLock(config_dir()):
         return _qr_login(timeout)
 

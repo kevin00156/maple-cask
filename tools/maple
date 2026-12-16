@@ -5,6 +5,7 @@
 #   maple login      只鑄 OTP 打進去(遊戲要已開、停在登入表單)
 #   maple stop       關遊戲(wineserver -k)
 #   maple status     遊戲 / wineserver 在不在
+#   maple passkey    用 passkey 重新登入一次(= maple-login login;沒註冊 passkey 就退回 QR)
 #   maple qr         強制重掃 QR(= maple-login login --qr)
 #   maple session    session 還活著嗎(= maple-login status)
 #   maple update     更新腳本到最新 Release,runner + prefix 同步到腳本版本(--rollback 退 runner;不分組別,一次全部)
@@ -275,6 +276,7 @@ case "${1:-}" in
     stop)    cmd_stop ;;
     setup)   cmd_setup ;;
     status)  cmd_status ;;
+    passkey) shift; exec "$HERE/maple-login" login "$@" ;;
     qr)      shift; exec "$HERE/maple-login" login --qr "$@" ;;
     session) shift; exec "$HERE/maple-login" status "$@" ;;
     *)       exec "$HERE/maple-login" "$@" ;;                 # otp / forget / keepalive / --name … 不再自己維護第二張表

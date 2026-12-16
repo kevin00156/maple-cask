@@ -65,12 +65,11 @@ class Tests(unittest.TestCase):
         with patch.object(p.subprocess, 'run', side_effect=[Mock(returncode=0), Mock(returncode=0, stdout=json.dumps(other).encode())]):
             with self.assertRaisesRegex(p.PasskeyError, '驗證'): p.secret('store', CRED)
 
-    def test_lock_has_no_user_quota_state(self):
+    def test_lock_keeps_no_state(self):
         with tempfile.TemporaryDirectory() as d:
             for _ in range(4):
-                with p.CredentialLock(d) as lock:
-                    self.assertEqual(lock.state, dict(dirty=False))
-                    lock.save()
+                with p.CredentialLock(d): pass
+            self.assertEqual([f.name for f in Path(d).iterdir()], ['passkey.lock'])
 
     def test_lock_competition(self):
         with tempfile.TemporaryDirectory() as d, p.Gate(d):
@@ -86,21 +85,6 @@ class Tests(unittest.TestCase):
             result = subprocess.run([sys.executable, '-c', script, str(TOOLS), d], capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 75)
 
-    def test_corrupt_safety_state_fails_closed(self):
-        with tempfile.TemporaryDirectory() as d:
-            Path(d, 'passkey-state.json').write_text('{}')
-            with self.assertRaises(p.PasskeyError):
-                with p.Gate(d): pass
-
-    def test_signcount_assertion_and_poll_max(self):
-        cdp = Mock(); cdp.call.return_value = {'credentials': [dict(CRED, signCount=3)]}
-        pages = p.Pages(cdp, CRED.copy()); pages.attached = {'t': ('s', 'a')}
-        pages.active = ('s', 'a')
-        pages.event({'method': 'WebAuthn.credentialAsserted', 'params': {'credential': dict(CRED, signCount=4)}})
-        with patch.object(p, 'secret') as save:
-            pages.sync()
-            self.assertEqual(save.call_args.args[1]['signCount'], 4)
-
     def fake_pages(self):
         pages = Mock()
         pages.assertions = 0
@@ -108,19 +92,10 @@ class Tests(unittest.TestCase):
         pages.attached = {'t': ('s', 'a')}
         return pages
 
-    def run_failed_login(self, sync_error=False):
-        with tempfile.TemporaryDirectory() as d:
-            pages = self.fake_pages()
-            if sync_error: pages.sync.side_effect = p.PasskeyError('save failed')
-            with patch.object(p, 'secret', return_value=CRED.copy()), patch.object(p, 'Pages', return_value=pages), patch.object(p, 'browser') as b:
-                b.return_value.__enter__.return_value = Mock()
-                with self.assertRaises(p.PasskeyError): p.login(Mock(PORTAL_BASE='https://invalid/'), d, '/unused', timeout=0)
-            pages.sync.assert_called_once()
-            with p.Gate(d) as gate:
-                self.assertEqual(gate.state['dirty'], sync_error)
-
-    def test_website_timeout_still_syncs_count(self): self.run_failed_login()
-    def test_save_failure_blocks_future_assertions(self): self.run_failed_login(True)
+    def test_reserve_failure_stops_before_browser(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(p, 'secret', side_effect=[CRED.copy(), p.PasskeyError('save failed')]), patch.object(p, 'browser') as browser:
+            with self.assertRaisesRegex(p.PasskeyError, 'save failed'): p.login(Mock(), d, '/unused')
+            browser.assert_not_called()
 
     def test_qr_fallback(self):
         args = Mock(qr=False, qr_timeout=12)
@@ -153,16 +128,13 @@ class Tests(unittest.TestCase):
             self.assertEqual(cli.cmd_otp(args), 0)
             fresh.assert_not_called(); login.close.assert_called_once()
 
-    def test_setup_save_failure_does_not_clear_dirty(self):
+    def test_setup_save_failure_is_reported(self):
         with tempfile.TemporaryDirectory() as d:
-            with p.Gate(d) as gate:
-                gate.state['dirty'] = True; gate.save()
             pages = self.fake_pages()
             pages.credentials.return_value = [CRED.copy()]
             with patch.object(p, 'secret', side_effect=[None, p.PasskeyError('save failed')]), patch.object(p, 'Pages', return_value=pages), patch.object(p, 'browser') as browser, patch('builtins.print'):
                 browser.return_value.__enter__.return_value = Mock()
                 with self.assertRaises(p.PasskeyError): p.setup(Mock(PORTAL_BASE='https://invalid/'), d, '/unused')
-            with p.Gate(d) as gate: self.assertTrue(gate.state['dirty'])
 
     def test_user_action_stops_without_qr(self):
         with patch.object(p, 'login', side_effect=p.UserActionRequired('locked')), patch.object(cli, 'qr_login') as qr, patch.object(cli, 'runtime_dir', return_value='/unused'):
@@ -274,7 +246,7 @@ class Tests(unittest.TestCase):
     def test_qr_has_shared_gate(self):
         with tempfile.TemporaryDirectory() as d, patch.object(cli, 'config_dir', return_value=d), patch.object(cli, '_qr_login', return_value='qr'):
             self.assertEqual(cli.qr_login(10), 'qr')
-            with p.Gate(d) as gate: self.assertEqual(gate.state, dict(dirty=False))
+            with p.Gate(d): pass  # 用完有放掉
 
 
 if __name__ == '__main__': unittest.main()
