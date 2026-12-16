@@ -23,6 +23,9 @@ from urllib.parse import urlsplit
 ATTRS = ['service', 'maple-login', 'account', 'gamapass']
 RP = 'accounts.gamania.com'
 FIELDS = ('credentialId', 'rpId', 'privateKey', 'userHandle', 'signCount')
+# signCount 只需遞增、不需連續:登入前先把計數跳這麼多存好再用,中途怎麼死都不會重用舊計數。
+# 必須大於一次登入可能的 assertion 數(最多點兩次 Passkey)。
+COUNT_STEP = 100
 OPTIONS = dict(protocol='ctap2', transport='internal', hasResidentKey=True,
                hasUserVerification=True, isUserVerified=True, automaticPresenceSimulation=True)
 
@@ -303,10 +306,9 @@ def browser(runtime, visible=False):
 
 
 class CredentialLock:
-    """Persistent nonsecret state; one lock spans credential read/assert/save.
+    """One flock spans credential read/reserve/assert. 只防同時執行,不記錄上次成敗。
 
-    dirty remains set after an unclean exit/save failure, so stale counters cannot
-    silently be reused. Recovery requires registering a new credential via setup.
+    舊版留下的 passkey-state.json(dirty/count/last)一律不讀。
     """
     def __init__(self, directory):
         self.directory = Path(directory)
@@ -316,25 +318,10 @@ class CredentialLock:
         self.fd = os.open(self.directory/'passkey.lock', os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            path = self.directory/'passkey-state.json'
-            self.state = json.loads(path.read_text()) if path.exists() else dict(dirty=False)
-            # Legacy count/last are inert: validate only credential safety state.
-            if not isinstance(self.state, dict) or type(self.state['dirty']) is not bool:
-                raise ValueError()
             return self
-        except (OSError, ValueError, KeyError, TypeError):
+        except OSError:
             os.close(self.fd)
-            raise PasskeyError('憑證忙碌或安全狀態無效；不進行登入') from None
-
-    def save(self):
-        fd, tmp = tempfile.mkstemp(dir=self.directory)
-        try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump(self.state, f); f.flush(); os.fsync(f.fileno())
-            os.replace(tmp, self.directory/'passkey-state.json')
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+            raise PasskeyError('另一個登入正在使用憑證；等它結束再試') from None
 
     def __exit__(self, *exc):
         os.close(self.fd)
@@ -373,6 +360,17 @@ class Pages:
             auth = self.cdp.call('WebAuthn.addVirtualAuthenticator', dict(options=options), sid)['authenticatorId']
             self.attached[t['targetId']] = (sid, auth)
         return targets
+
+    def first(self, timeout=10):
+        """瀏覽器回應 CDP 時第一個分頁不一定建好了(Windows 上實測 12 次有 5 次還沒):等它出現。"""
+        end = time.monotonic() + timeout
+        while True:
+            for t in self.refresh():
+                if t['targetId'] in self.attached:
+                    return self.attached[t['targetId']][0]
+            if time.monotonic() >= end:
+                raise PasskeyError('瀏覽器沒有開出分頁')
+            time.sleep(.05)
 
     def activate(self, sid):
         """Move the sole assertion-capable credential, never clone counters.
@@ -418,28 +416,24 @@ class Pages:
                           button='left', buttons=1 if kind == 'mousePressed' else 0, clickCount=1), sid)
         return True
 
-    def credentials(self, strict=False):
+    def credentials(self):
         values = []
-        sources = ([self.active] if self.active else []) if self.credential else self.attached.values()
-        for sid, auth in sources:
+        for sid, auth in self.attached.values():
             try:
                 values += self.cdp.call('WebAuthn.getCredentials', dict(authenticatorId=auth), sid)['credentials']
             except PasskeyError:
-                if strict:
-                    raise PasskeyError('無法確認 signCount；暫停 passkey 直到重新註冊') from None
                 continue  # setup may have closed a tab
         return values
 
-    def sync(self):
-        found = False
-        for c in self.credentials(strict=True):
-            if c['credentialId'] == self.credential['credentialId']:
-                found = True
-                self.count = max(self.count, c['signCount'])
-        if not found and self.active:
-            raise PasskeyError('無法確認憑證計數；請重新 setup 或使用 QR')
-        self.credential['signCount'] = self.count
-        secret('store', self.credential)
+
+def reserve():
+    """取出憑證,先把跳號後的計數存進 keyring 才交出去;存不進去就不登入,下次照樣能再試。"""
+    cred = secret('lookup')
+    if cred is None:
+        raise PasskeyUnavailable('沒有專用 passkey')
+    cred['signCount'] += COUNT_STEP
+    secret('store', cred)
+    return cred
 
 
 CAPTCHA_VISIBLE = """(() => [...document.querySelectorAll('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],.cf-turnstile')].some(e => {const r=e.getBoundingClientRect();return r.width>0 && r.height>0 && getComputedStyle(e).visibility!='hidden'}))()"""
@@ -469,13 +463,22 @@ GAMA_POINT = "(() => {" + DOM_CANDIDATES + """
 CLICK_PASS = "(() => {" + DOM_CANDIDATES + "let e=p.find(ready);if(!e)return false;e.click();return true})()"
 
 
+# 登入頁 2026-12 起走 login.games.gamania.com;舊網域保留。OBSERVE 的 JS 用同一張表。
+HOSTS = {'login.beanfun.com': 'entry', 'login.games.gamania.com': 'entry',
+         RP: 'rp', 'tw.beanfun.com': 'portal'}
+
+
 def host_class(host):
-    return {'login.beanfun.com': 'entry', RP: 'rp', 'tw.beanfun.com': 'portal'}.get(host, 'other')
+    return HOSTS.get(host, 'other')
+
+
+def ip_blocked(url):
+    u = urlsplit(url)
+    return u.hostname == 'tw.games.gamania.com' and 'blockipmessage' in u.path.lower()
 
 
 # Only aggregate counts/fixed classifications cross the JS boundary. No DOM/URL.
-OBSERVE = "(() => {" + DOM_CANDIDATES + """
- return {host:({'login.beanfun.com':'entry','accounts.gamania.com':'rp','tw.beanfun.com':'portal'})[location.hostname]||'other',
+OBSERVE = "(() => {" + DOM_CANDIDATES + " return {host:(" + json.dumps(HOSTS) + ")[location.hostname]||'other'," + """
  iframes:document.querySelectorAll('iframe').length,
  gama:g.length,gama_visible:g.filter(visible).length,gama_ready:g.filter(ready).length,
  passkey:p.length,passkey_visible:p.filter(visible).length,passkey_ready:p.filter(ready).length,
@@ -558,18 +561,11 @@ def login(bfotp, directory, runtime, timeout=90, diagnostic=None):
 
 
 def _login(bfotp, directory, runtime, timeout, diag):
-    with CredentialLock(directory) as gate:
-        if gate.state['dirty']:
-            raise PasskeyError('上次 signCount 未安全保存；請重新 passkey-setup 或使用 QR')
-        cred = secret('lookup')
-        if cred is None:
-            raise PasskeyUnavailable('沒有專用 passkey')
+    with CredentialLock(directory):
+        cred = reserve()
         with browser(runtime) as cdp:
             pages = Pages(cdp, cred)
-            targets = pages.refresh()
-            sid = pages.attached[next(t['targetId'] for t in targets if t['type']=='page')][0]
-            gate.state['dirty'] = True; gate.save()
-            session = None
+            sid = pages.first()
             try:
                 cdp.call('Page.navigate', dict(url=bfotp.PORTAL_BASE+'beanfun_block/bflogin/default.aspx?service=999999_T0'), sid)
                 end = time.monotonic()+timeout
@@ -583,6 +579,8 @@ def _login(bfotp, directory, runtime, timeout, diag):
                 pass_visit_clicked = False
                 while time.monotonic() < end:
                     targets = pages.refresh()
+                    if any(ip_blocked(t.get('url', '')) for t in targets):
+                        raise UserActionRequired('beanfun 暫時鎖定了這個 IP（短時間造訪過於頻繁）；請稍後再試，不要連續重跑')
                     target_count = sum(t['type'] == 'page' for t in targets)
                     observed = []
                     for t in targets:
@@ -655,40 +653,23 @@ def _login(bfotp, directory, runtime, timeout, diag):
                                 accounts = bfotp.list_accounts(session, token, bfotp.DEFAULT_SERVICE_CODE, bfotp.DEFAULT_SERVICE_REGION)
                                 return session, token, accounts
                             except BaseException:
-                                # 尚未交付呼叫端：中止亦須清理，仍由 finally 同步計數。
-                                session.close()
-                                session = None
+                                session.close()  # 尚未交付呼叫端：中止亦須清理。
                                 raise
                     time.sleep(.3)
                 raise NavigationTimeout(f'passkey 登入逾時：未確認導航或登入完成，stage={stage}，assertions={pages.assertions}；不自動重試')
             finally:
-                try:
-                    pages.sync()  # includes assertions followed by website/API failure
-                    gate.state['dirty'] = False; gate.save()
-                except (KeyboardInterrupt, SystemExit):
-                    if session is not None:
-                        session.close()
-                    raise  # 不清 dirty、不重試；保留原始中止訊號。
-                except Exception:
-                    diag.emit(dict(saved=False, assertions=pages.assertions))
-                    if session is not None:
-                        session.close()
-                    raise UserActionRequired('signCount 未能安全保存；請使用者確認 keyring，暫停登入') from None
-                else:
-                    # Output is not part of the persistence transaction.
-                    diag.emit(dict(saved=True, assertions=pages.assertions))
+                diag.emit(dict(assertions=pages.assertions))
 
 
 def setup(bfotp, directory, runtime, timeout=900):
-    with CredentialLock(directory) as gate:
+    with CredentialLock(directory):
         if secret('lookup') is not None:
             if input('已有專用憑證（不刪除）；註冊新的一把並取代 keyring？輸入 yes：') != 'yes':
                 raise PasskeyError('未取代既有憑證')
         print('請在新視窗自行登入、處理確認/CAPTCHA，並新增一把 maple-login 專用 passkey。不要選 Bitwarden。')
         with browser(runtime, visible=True) as cdp:
             pages = Pages(cdp)
-            targets = pages.refresh()
-            sid = pages.attached[next(t['targetId'] for t in targets if t['type']=='page')][0]
+            sid = pages.first()
             cdp.call('Page.navigate', dict(url=bfotp.PORTAL_BASE+'beanfun_block/bflogin/default.aspx?service=999999_T0'), sid)
             end = time.monotonic()+timeout
             while time.monotonic() < end:
@@ -696,7 +677,6 @@ def setup(bfotp, directory, runtime, timeout=900):
                 for c in pages.credentials():
                     if c.get('rpId') == RP:
                         secret('store', {k: c[k] for k in FIELDS})
-                        gate.state['dirty'] = False; gate.save()
                         print('專用 passkey 已存入 Secret Service。')
                         return
                 time.sleep(.3)
