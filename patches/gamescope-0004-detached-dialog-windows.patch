@@ -42,6 +42,16 @@ works on Windows, where the chat is dragged to a free part of the desktop.
 ctx->root_width now is the width of the main monitor, so nothing changes for
 the game: wine reports the same primary monitor, also after a mode change.
 
+Two bugs of gamescope itself that this runs into:
+
+- MapNotify's override_redirect was ignored.  wine creates the chat override
+  redirect and changes that right before mapping it, which has no event of its
+  own, so the chat was never taken for a managed window unless a
+  ConfigureNotify happened to follow.
+- A layer that is entirely off the output was counted as handed to the host
+  without being attached.  The host never released it, the client ran out of
+  swapchain images and hung, and the game with it as both share a device.
+
 Tested in a virtual KWin (kwin_wayland --virtual, input through
 org_kde_kwin_fake_input) with two X windows that have the hints of the game
 and its chat: click coordinates and key target in both, including where the
@@ -49,14 +59,16 @@ two overlap in X; window resized by the client and by the host; output scale
 1.5; close, reopen; 40 open/close cycles with concurrent input under
 AddressSanitizer.  A Win32 program that opens the same kind of windows, run by
 wine, has WindowFromPoint() return the game where the chat used to be, and
-keeps menus and tooltips in the game.  Without the option, events and output
+keeps menus and tooltips in the game.  A D3D11 program
+with a swapchain in each window keeps presenting to both, wherever the second
+one is and whether it is detached or not.  Without the option, events and output
 are the same as before the patch.
 
 Known: a click in the same millisecond as the pointer entering the other
 window is lost.
 ---
 diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
-index d74268b..acdb425 100644
+index d74268b..3338da5 100644
 --- a/src/Backends/WaylandBackend.cpp
 +++ b/src/Backends/WaylandBackend.cpp
 @@ -147,10 +147,10 @@ namespace gamescope
@@ -325,16 +337,33 @@ index d74268b..acdb425 100644
          libdecor_frame_commit( m_pFrame, pState, pConfiguration );
          libdecor_state_free( pState );
      }
-@@ -1666,7 +1745,7 @@ namespace gamescope
+@@ -1648,9 +1727,7 @@ namespace gamescope
+ 
+         if ( pBuffer )
+         {
+-            pWaylandFb->OnCompositorAcquire();
+-
+-            Present(
++            std::optional<WaylandPlaneState> oState =
+                 ClipPlane( WaylandPlaneState
+                 {
+                     .pBuffer     = pBuffer,
+@@ -1666,7 +1743,13 @@ namespace gamescope
                      .pHDRMetadata = pLayer->hdr_metadata_blob,
                      .bOpaque     = pLayer->zpos == g_zposBase,
                      .uFractionalScale = GetScale(),
 -                } ) );
-+                }, m_pConnector->OutputWidth(), m_pConnector->OutputHeight() ) );
++                }, m_pConnector->OutputWidth(), m_pConnector->OutputHeight() );
++
++            // Clipped away: the host never gets this buffer, so it would never release it either.
++            if ( oState )
++                pWaylandFb->OnCompositorAcquire();
++
++            Present( oState );
          }
          else
          {
-@@ -1676,7 +1755,8 @@ namespace gamescope
+@@ -1676,7 +1759,8 @@ namespace gamescope
  
      void CWaylandPlane::UpdateVRRRefreshRate()
      {
@@ -344,7 +373,7 @@ index d74268b..acdb425 100644
              return;
  
          if ( !m_pConnector->HostCompositorIsCurrentlyVRR() )
-@@ -1732,15 +1812,11 @@ namespace gamescope
+@@ -1732,15 +1816,11 @@ namespace gamescope
          int nWidth, nHeight;
          if ( !libdecor_configuration_get_content_size( pConfiguration, m_pFrame, &nWidth, &nHeight ) )
          {
@@ -364,7 +393,7 @@ index d74268b..acdb425 100644
  
          CommitLibDecor( pConfiguration );
  
-@@ -1748,6 +1824,14 @@ namespace gamescope
+@@ -1748,6 +1828,14 @@ namespace gamescope
  	}
      void CWaylandPlane::LibDecor_Frame_Close( libdecor_frame *pFrame )
      {
@@ -379,7 +408,7 @@ index d74268b..acdb425 100644
          raise( SIGTERM );
      }
      void CWaylandPlane::LibDecor_Frame_Commit( libdecor_frame *pFrame )
-@@ -1764,6 +1848,15 @@ namespace gamescope
+@@ -1764,6 +1852,15 @@ namespace gamescope
      }
      void CWaylandPlane::Wayland_PresentationFeedback_Presented( struct wp_presentation_feedback *pFeedback, uint32_t uTVSecHi, uint32_t uTVSecLo, uint32_t uTVNSec, uint32_t uRefreshCycle, uint32_t uSeqHi, uint32_t uSeqLo, uint32_t uFlags )
      {
@@ -395,7 +424,7 @@ index d74268b..acdb425 100644
          uint64_t ulTime = ( ( ( uint64_t( uTVSecHi ) << 32ul ) | uTVSecLo ) * 1'000'000'000lu ) +
                            ( uint64_t( uTVNSec ) );
  
-@@ -1793,6 +1886,7 @@ namespace gamescope
+@@ -1793,6 +1890,7 @@ namespace gamescope
      }
      void CWaylandPlane::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
      {
@@ -403,7 +432,7 @@ index d74268b..acdb425 100644
          wp_presentation_feedback_destroy( pFeedback );
  
          // Nudge so that steamcompmgr releases commits.
-@@ -1925,22 +2019,17 @@ namespace gamescope
+@@ -1925,22 +2023,17 @@ namespace gamescope
      {
          bool bDirty = false;
  
@@ -431,7 +460,7 @@ index d74268b..acdb425 100644
              bDirty = true;
          }
  
-@@ -2276,7 +2365,19 @@ namespace gamescope
+@@ -2276,7 +2369,19 @@ namespace gamescope
  
      IBackendConnector *CWaylandBackend::GetCurrentConnector()
      {
@@ -452,7 +481,7 @@ index d74268b..acdb425 100644
      }
      IBackendConnector *CWaylandBackend::GetConnector( GamescopeScreenType eScreenType )
      {
-@@ -2353,7 +2454,8 @@ namespace gamescope
+@@ -2353,7 +2458,8 @@ namespace gamescope
      std::shared_ptr<IBackendConnector> CWaylandBackend::CreateVirtualConnector( uint64_t ulVirtualConnectorKey )
      {
          std::shared_ptr<CWaylandConnector> pConnector = std::make_shared<CWaylandConnector>( this, ulVirtualConnectorKey );
@@ -462,7 +491,7 @@ index d74268b..acdb425 100644
  
          if ( !pConnector->Init() )
          {
-@@ -2665,12 +2767,14 @@ namespace gamescope
+@@ -2665,12 +2771,14 @@ namespace gamescope
  
          m_uPointerEnterSerial = uSerial;
          m_bMouseEntered = true;
@@ -478,7 +507,7 @@ index d74268b..acdb425 100644
  			return;
  
          m_bMouseEntered = false;
-@@ -2685,12 +2789,14 @@ namespace gamescope
+@@ -2685,12 +2793,14 @@ namespace gamescope
  
          m_uKeyboardEnterSerial = uSerial;
          m_bKeyboardEntered = true;
@@ -494,7 +523,7 @@ index d74268b..acdb425 100644
  			return;
  
          m_bKeyboardEntered = false;
-@@ -2931,6 +3037,13 @@ namespace gamescope
+@@ -2931,6 +3041,13 @@ namespace gamescope
          }
      }
  
@@ -508,7 +537,7 @@ index d74268b..acdb425 100644
      void CWaylandInputThread::HandleKey( uint32_t uKey, bool bPressed )
      {
          if ( m_uKeyModifiers & m_uModMask[ GAMESCOPE_WAYLAND_MOD_META ] )
-@@ -3081,7 +3194,10 @@ namespace gamescope
+@@ -3081,7 +3198,10 @@ namespace gamescope
  		if ( !IsGamescopeToplevel( pSurface ) )
  			return;
  
@@ -520,7 +549,7 @@ index d74268b..acdb425 100644
  		m_bMouseEntered = true;
  		m_uPointerEnterSerial = uSerial;
  
-@@ -3089,10 +3205,14 @@ namespace gamescope
+@@ -3089,10 +3209,14 @@ namespace gamescope
  	}
  	void CWaylandInputThread::Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
  	{
@@ -537,7 +566,7 @@ index d74268b..acdb425 100644
  		m_bMouseEntered = false;
  	}
  	void CWaylandInputThread::Wayland_Pointer_Motion( wl_pointer *pPointer, uint32_t uTime, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
-@@ -3101,10 +3221,8 @@ namespace gamescope
+@@ -3101,10 +3225,8 @@ namespace gamescope
  		if ( !m_bMouseEntered )
  			return;
  
@@ -550,7 +579,7 @@ index d74268b..acdb425 100644
  
          if ( m_pRelativePointer.load() != nullptr )
              return;
-@@ -3117,7 +3235,14 @@ namespace gamescope
+@@ -3117,7 +3239,14 @@ namespace gamescope
              return;
          }
  
@@ -566,7 +595,7 @@ index d74268b..acdb425 100644
          if ( !oState )
              return;
  
-@@ -3139,6 +3264,11 @@ namespace gamescope
+@@ -3139,6 +3268,11 @@ namespace gamescope
          if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
              return;
  
@@ -578,7 +607,7 @@ index d74268b..acdb425 100644
          wlserver_lock();
          wlserver_mousebutton( uButton, uState == WL_POINTER_BUTTON_STATE_PRESSED, ++m_uFakeTimestamp );
          wlserver_unlock();
-@@ -3264,7 +3394,8 @@ namespace gamescope
+@@ -3264,7 +3398,8 @@ namespace gamescope
      }
      void CWaylandInputThread::Wayland_Keyboard_Leave( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface )
      {
@@ -634,7 +663,7 @@ index eef4264..ec9bc05 100644
  	"                                 If this is not set, and there is a HDR client, it will be tonemapped SDR.\n"
  	"  --sdr-gamut-wideness           Set the 'wideness' of the gamut for SDR comment. 0 - 1.\n"
 diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
-index ea52ab5..9f7e7d8 100644
+index ea52ab5..b5a7d9d 100644
 --- a/src/steamcompmgr.cpp
 +++ b/src/steamcompmgr.cpp
 @@ -1952,14 +1952,45 @@ window_is_fullscreen( steamcompmgr_win_t *w )
@@ -877,7 +906,19 @@ index ea52ab5..9f7e7d8 100644
  			wlserver_mousefocus( main_surface, INT32_MAX, INT32_MAX );
  
  		steamcompmgr_win_t *keyboardFocusWindow = pCurrentFocus->inputFocusWindow;
-@@ -9118,7 +9237,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
+@@ -8697,7 +8816,11 @@ void xwayland_ctx_t::Dispatch()
+ 				steamcompmgr_win_t * w = find_win(ctx, ev.xmap.window);
+ 
+ 				if (w && w->xwayland().id == ev.xmap.window)
++				{
++					// Can have changed since the window was created, there is no event for just that.
++					w->xwayland().a.override_redirect = ev.xmap.override_redirect;
+ 					map_win(ctx, ev.xmap.window, ev.xmap.serial);
++				}
+ 				break;
+ 			}
+ 			case UnmapNotify:
+@@ -9118,7 +9241,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
  	ctx->atoms.wm_protocols = XInternAtom(ctx->dpy, "WM_PROTOCOLS", false);
  	ctx->atoms.wm_delete_window = XInternAtom(ctx->dpy, "WM_DELETE_WINDOW", false);
  
@@ -886,7 +927,7 @@ index ea52ab5..9f7e7d8 100644
  	ctx->root_height = DisplayHeight(ctx->dpy, ctx->scr);
  
  	ctx->allDamage = None;
-@@ -10572,10 +10691,20 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10572,10 +10695,20 @@ steamcompmgr_main(int argc, char **argv)
  		if ( cv_adaptive_sync_ignore_overlay )
  			nIgnoredOverlayRepaints = 0;
  
@@ -907,7 +948,7 @@ index ea52ab5..9f7e7d8 100644
  			const UpscaleSettings_t upscaleSettings = GetUpscaleSettings(
  				window_is_steam( pPaintFocus->focusWindow ),
  				g_wantedUpscaleFilter,
-@@ -10618,9 +10747,6 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10618,9 +10751,6 @@ steamcompmgr_main(int argc, char **argv)
  
  			// If we are running behind, allow tearing.
  
