@@ -34,13 +34,14 @@ game_size() {
     [ -n "$w" ] && [ -n "$h" ] && echo "-w 1920 -h 1080 -W $((16#$w)) -H $((16#$h))" || echo "-W 1366 -H 768"
 }
 GS_ARGS=${GS_ARGS:-$(game_size)}
-# 聊天室獨立視窗(MC-34):要 gamescope-0004 與 Wayland 桌面,缺了就照舊畫在遊戲裡,不擋開遊戲
+# 聊天室獨立視窗(MC-34):要 gamescope-0004、runner 的 0014 與 Wayland 桌面,缺一個就照舊畫在遊戲裡,不擋開遊戲
 if [ "${MAPLE_DETACH_CHAT:-0}" = 1 ]; then
-    if [ -n "${WAYLAND_DISPLAY:-}" ] && [[ $(gamescope --help 2>&1) == *PerDialog* ]]; then
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [[ $(gamescope --help 2>&1) == *PerDialog* ]] &&
+       grep -qaF WINE_X11_MANAGE_OWNED_POPUPS "$WINE_ROOT/lib/wine/x86_64-unix/winex11.so"; then
         GS_ARGS+=" --virtual-connector-strategy PerDialog"
-        export WINE_X11_MANAGE_OWNED_POPUPS=1      # runner 的 0014:聊天室一打開就是獨立視窗,不用先點一下
+        export WINE_X11_MANAGE_OWNED_POPUPS=1      # 沒有它聊天室會停在看不見的第二個螢幕
     else
-        echo "提示:MAPLE_DETACH_CHAT=1 需要 Wayland 桌面和 build/build-gamescope.sh 建的 gamescope(含 gamescope-0004),這次照舊" >&2
+        echo "提示:MAPLE_DETACH_CHAT=1 需要 Wayland 桌面和 build/build-gamescope.sh 建的 gamescope(含 gamescope-0004)、build/build-wine.sh 建的 runner(含 0014),這次照舊" >&2
     fi
 fi
 echo "gamescope $GS_ARGS"

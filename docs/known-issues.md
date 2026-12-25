@@ -217,7 +217,7 @@ KDE 的輸出縮放全是 1,不是 KWin 放大。
 
 - 需要:Wayland 桌面、`build/build-gamescope.sh` 建的 gamescope;`env.sh` 加 `export MAPLE_DETACH_CHAT=1`,下次開遊戲生效。
   缺任何一樣就照舊畫在遊戲裡,只在 log 留一行提示。發行版的 gamescope 不行。
-- runner 要含 `patches/0014`;沒有的話聊天室會先畫在遊戲裡,點一下才獨立。
+- runner 要含 `patches/0014`;沒有的話 `gs-run.sh` 會提示,聊天室照舊畫在遊戲裡。
 - 要移動拖**桌面給的標題列**;遊戲自己畫的「MAPLESTORY CHAT」標題列只移動它在遊戲桌面裡的位置,桌面上看不出來。
 - 開起來是 1:1(字最清楚)。聊天室固定 410×806、遊戲沒宣告可以調整,所以拉大縮小是縮放畫面,不會多顯示內容。
 - 遊戲其他有 owner 的對話框也會自成視窗。

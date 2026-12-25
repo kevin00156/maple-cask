@@ -59,10 +59,9 @@ two overlap in X; window resized by the client and by the host; output scale
 1.5; close, reopen; 40 open/close cycles with concurrent input under
 AddressSanitizer.  A Win32 program that opens the same kind of windows, run by
 wine, has WindowFromPoint() return the game where the chat used to be, and
-keeps menus and tooltips in the game.  A D3D11 program
-with a swapchain in each window keeps presenting to both, wherever the second
-one is and whether it is detached or not.  Without the option, events and output
-are the same as before the patch.
+keeps menus and tooltips in the game.  A D3D11 program with a swapchain in each
+window keeps presenting to both, wherever the second one is and whether it is
+detached or not.  Without the option, events are the same as before the patch.
 
 Known: a click in the same millisecond as the pointer entering the other
 window is lost.
