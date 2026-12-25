@@ -30,6 +30,9 @@ single g_nOutputWidth/Height:
 - It does not drive refresh rate, vblank timing, fullscreen state, relative
   mouse mode or screenshots, and never takes the full composite path (whose
   images are the size of the main output): no FSR/NIS or HDR conversion.
+- Its host window is a child of the game's (xdg_toplevel.set_parent), which
+  keeps it above the game, and has the app id gamescope-dialog.  Where it opens
+  is up to the host; with an app id of its own a window rule can decide that.
 - Input method windows are only drawn on the output being typed into,
   clamped to it (goes on top of gamescope-0001).
 
@@ -67,7 +70,7 @@ Known: a click in the same millisecond as the pointer entering the other
 window is lost.
 ---
 diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
-index d74268b..3338da5 100644
+index d74268b..f6aa78d 100644
 --- a/src/Backends/WaylandBackend.cpp
 +++ b/src/Backends/WaylandBackend.cpp
 @@ -147,10 +147,10 @@ namespace gamescope
@@ -103,18 +106,19 @@ index d74268b..3338da5 100644
          bool m_bNeedsDecorCommit = false;
          uint32_t m_uFractionalScale = 120;
          bool m_bHasRecievedScale = false;
-@@ -407,6 +410,10 @@ namespace gamescope
+@@ -407,6 +410,11 @@ namespace gamescope
          void SetFullscreen( bool bFullscreen ); // Thread safe, can be called from the input thread.
          void UpdateFullscreenState();
  
 +        // PerDialog: this connector shows one dialog in a host window sized to it.
 +        bool IsDetached() const { return m_bDetached; }
++        CWaylandPlane *GetPrimaryPlane() { return &m_Planes[0]; }
 +        uint32_t &OutputWidth()  { return m_bDetached ? m_uDetachedWidth  : g_nOutputWidth; }
 +        uint32_t &OutputHeight() { return m_bDetached ? m_uDetachedHeight : g_nOutputHeight; }
  
          bool HostCompositorIsCurrentlyVRR() const { return m_bHostCompositorIsCurrentlyVRR; }
          void SetHostCompositorIsCurrentlyVRR( bool bActive ) { m_bHostCompositorIsCurrentlyVRR = bActive; }
-@@ -419,6 +426,9 @@ namespace gamescope
+@@ -419,6 +427,9 @@ namespace gamescope
  
          virtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync ) override;
  
@@ -124,7 +128,7 @@ index d74268b..3338da5 100644
          virtual gamescope::GamescopeScreenType GetScreenType() const override;
          virtual GamescopePanelOrientation GetCurrentOrientation() const override;
          virtual bool SupportsHDR() const override;
-@@ -469,6 +479,11 @@ namespace gamescope
+@@ -469,6 +480,11 @@ namespace gamescope
  
          friend CWaylandPlane;
  
@@ -136,7 +140,7 @@ index d74268b..3338da5 100644
          BackendConnectorHDRInfo m_HDRInfo{};
          uint32_t m_uReferenceLuminance = 203;
          uint32_t m_uMaxTargetLuminance = 203;
-@@ -530,6 +545,7 @@ namespace gamescope
+@@ -530,6 +546,7 @@ namespace gamescope
          std::shared_ptr<T> QueueLaunder( T* pObject );
  
          void SetRelativePointer( bool bRelative );
@@ -144,7 +148,7 @@ index d74268b..3338da5 100644
  
      private:
  
-@@ -566,7 +582,10 @@ namespace gamescope
+@@ -566,7 +583,10 @@ namespace gamescope
          double m_flScrollAccum[2] = { 0.0, 0.0 };
          uint32_t m_uAxisSource = WL_POINTER_AXIS_SOURCE_WHEEL;
  
@@ -155,15 +159,16 @@ index d74268b..3338da5 100644
  
          std::optional<wl_fixed_t> m_ofPendingCursorX;
          std::optional<wl_fixed_t> m_ofPendingCursorY;
-@@ -668,6 +687,7 @@ namespace gamescope
+@@ -668,6 +688,8 @@ namespace gamescope
          virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
  
          virtual IBackendConnector *GetCurrentConnector() override;
 +        virtual IBackendConnector *GetCurrentMouseConnector() override;
++        libdecor_frame *GetBaseFrame() const;
          virtual IBackendConnector *GetConnector( GamescopeScreenType eScreenType ) override;
  
          virtual bool SupportsPlaneHardwareCursor() const override;
-@@ -733,9 +753,15 @@ namespace gamescope
+@@ -733,9 +755,15 @@ namespace gamescope
          wl_region *GetFullRegion() const { return m_pFullRegion; }
          CWaylandFb *GetBlackFb() const { return m_BlackFb.get(); }
  
@@ -181,7 +186,7 @@ index d74268b..3338da5 100644
          }
  
      private:
-@@ -808,7 +834,10 @@ namespace gamescope
+@@ -808,7 +836,10 @@ namespace gamescope
          xdg_toplevel_icon_manager_v1 *m_pToplevelIconManager = nullptr;
  
          // TODO: Restructure and remove the need for this.
@@ -193,7 +198,7 @@ index d74268b..3338da5 100644
  
          wl_data_device_manager *m_pDataDeviceManager = nullptr;
          wl_data_device *m_pDataDevice = nullptr;
-@@ -988,14 +1017,44 @@ namespace gamescope
+@@ -988,14 +1019,44 @@ namespace gamescope
      CWaylandConnector::CWaylandConnector( CWaylandBackend *pBackend, uint64_t ulVirtualConnectorKey )
          : CBaseBackendConnector{ ulVirtualConnectorKey }
          , m_pBackend( pBackend )
@@ -239,7 +244,7 @@ index d74268b..3338da5 100644
      }
  
      bool CWaylandConnector::UpdateEdid()
-@@ -1014,7 +1073,7 @@ namespace gamescope
+@@ -1014,7 +1075,7 @@ namespace gamescope
                  return false;
          }
  
@@ -248,7 +253,7 @@ index d74268b..3338da5 100644
          {
              m_bDesiredFullscreenState = true;
              g_bFullscreen = false;
-@@ -1037,6 +1096,10 @@ namespace gamescope
+@@ -1037,6 +1098,10 @@ namespace gamescope
  
      void CWaylandConnector::UpdateFullscreenState()
      {
@@ -259,7 +264,7 @@ index d74268b..3338da5 100644
          if ( !m_bVisible )
              g_bFullscreen = false;
  
-@@ -1089,6 +1152,10 @@ namespace gamescope
+@@ -1089,6 +1154,10 @@ namespace gamescope
  
              bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
  
@@ -270,7 +275,7 @@ index d74268b..3338da5 100644
              if ( !bNeedsFullComposite )
              {
                  bool bNeedsBacking = true;
-@@ -1113,8 +1180,8 @@ namespace gamescope
+@@ -1113,8 +1182,8 @@ namespace gamescope
                              .pBuffer     = m_pBackend->GetBlackFb()->GetHostBuffer(),
                              .flSrcWidth  = 1.0,
                              .flSrcHeight = 1.0,
@@ -281,7 +286,7 @@ index d74268b..3338da5 100644
                              .eColorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU,
                              .bOpaque     = true,
                              .uFractionalScale = pPlane->GetScale(),
-@@ -1161,8 +1228,12 @@ namespace gamescope
+@@ -1161,8 +1230,12 @@ namespace gamescope
  
          wl_display_flush( m_pBackend->GetDisplay() );
  
@@ -296,7 +301,7 @@ index d74268b..3338da5 100644
  
          m_pBackend->PollState();
  
-@@ -1244,6 +1315,9 @@ namespace gamescope
+@@ -1244,6 +1317,9 @@ namespace gamescope
      void CWaylandConnector::SetRelativeMouseMode( bool bRelative )
      {
          // TODO: Do more tracking across multiple connectors, and activity here if we ever want to use this.
@@ -306,7 +311,7 @@ index d74268b..3338da5 100644
          m_pBackend->SetRelativeMouseMode( m_Planes[0].GetSurface(), bRelative );
      }
      void CWaylandConnector::SetVisible( bool bVisible )
-@@ -1355,6 +1429,10 @@ namespace gamescope
+@@ -1355,6 +1431,10 @@ namespace gamescope
  
          m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
          m_pOutputs.clear();
@@ -317,7 +322,22 @@ index d74268b..3338da5 100644
          m_bNeedsDecorCommit = false;
  
          m_oCurrentPlaneState = std::nullopt;
-@@ -1465,6 +1543,7 @@ namespace gamescope
+@@ -1420,8 +1500,13 @@ namespace gamescope
+ 			wl_proxy_set_tag( (wl_proxy *)m_pSurface, &GAMESCOPE_toplevel_tag );
+             m_pFrame = libdecor_decorate( m_pBackend->GetLibDecor(), m_pSurface, &s_LibDecorFrameInterface, this );
+             libdecor_frame_set_title( m_pFrame, "Gamescope" );
+-            libdecor_frame_set_app_id( m_pFrame, "gamescope" );
++            // Dialogs have their own, so that the host's window rules can tell them from the game.
++            libdecor_frame_set_app_id( m_pFrame, m_pConnector->IsDetached() ? "gamescope-dialog" : "gamescope" );
+             libdecor_frame_map( m_pFrame );
++
++            // Keeps them above the game. Needs the toplevel that mapping makes.
++            if ( m_pConnector->IsDetached() )
++                libdecor_frame_set_parent( m_pFrame, m_pBackend->GetBaseFrame() );
+         }
+         else
+         {
+@@ -1465,6 +1550,7 @@ namespace gamescope
              {
                  struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_pSurface );
                  wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
@@ -325,7 +345,7 @@ index d74268b..3338da5 100644
              }
  
              if ( m_pWPColorManagedSurface )
-@@ -1616,8 +1695,8 @@ namespace gamescope
+@@ -1616,8 +1702,8 @@ namespace gamescope
      {
          int32_t uScale = GetScale();
          libdecor_state *pState = libdecor_state_new(
@@ -336,7 +356,7 @@ index d74268b..3338da5 100644
          libdecor_frame_commit( m_pFrame, pState, pConfiguration );
          libdecor_state_free( pState );
      }
-@@ -1648,9 +1727,7 @@ namespace gamescope
+@@ -1648,9 +1734,7 @@ namespace gamescope
  
          if ( pBuffer )
          {
@@ -347,7 +367,7 @@ index d74268b..3338da5 100644
                  ClipPlane( WaylandPlaneState
                  {
                      .pBuffer     = pBuffer,
-@@ -1666,7 +1743,13 @@ namespace gamescope
+@@ -1666,7 +1750,13 @@ namespace gamescope
                      .pHDRMetadata = pLayer->hdr_metadata_blob,
                      .bOpaque     = pLayer->zpos == g_zposBase,
                      .uFractionalScale = GetScale(),
@@ -362,7 +382,7 @@ index d74268b..3338da5 100644
          }
          else
          {
-@@ -1676,7 +1759,8 @@ namespace gamescope
+@@ -1676,7 +1766,8 @@ namespace gamescope
  
      void CWaylandPlane::UpdateVRRRefreshRate()
      {
@@ -372,7 +392,7 @@ index d74268b..3338da5 100644
              return;
  
          if ( !m_pConnector->HostCompositorIsCurrentlyVRR() )
-@@ -1732,15 +1816,11 @@ namespace gamescope
+@@ -1732,15 +1823,11 @@ namespace gamescope
          int nWidth, nHeight;
          if ( !libdecor_configuration_get_content_size( pConfiguration, m_pFrame, &nWidth, &nHeight ) )
          {
@@ -392,7 +412,7 @@ index d74268b..3338da5 100644
  
          CommitLibDecor( pConfiguration );
  
-@@ -1748,6 +1828,14 @@ namespace gamescope
+@@ -1748,6 +1835,14 @@ namespace gamescope
  	}
      void CWaylandPlane::LibDecor_Frame_Close( libdecor_frame *pFrame )
      {
@@ -407,7 +427,7 @@ index d74268b..3338da5 100644
          raise( SIGTERM );
      }
      void CWaylandPlane::LibDecor_Frame_Commit( libdecor_frame *pFrame )
-@@ -1764,6 +1852,15 @@ namespace gamescope
+@@ -1764,6 +1859,15 @@ namespace gamescope
      }
      void CWaylandPlane::Wayland_PresentationFeedback_Presented( struct wp_presentation_feedback *pFeedback, uint32_t uTVSecHi, uint32_t uTVSecLo, uint32_t uTVNSec, uint32_t uRefreshCycle, uint32_t uSeqHi, uint32_t uSeqLo, uint32_t uFlags )
      {
@@ -423,7 +443,7 @@ index d74268b..3338da5 100644
          uint64_t ulTime = ( ( ( uint64_t( uTVSecHi ) << 32ul ) | uTVSecLo ) * 1'000'000'000lu ) +
                            ( uint64_t( uTVNSec ) );
  
-@@ -1793,6 +1890,7 @@ namespace gamescope
+@@ -1793,6 +1897,7 @@ namespace gamescope
      }
      void CWaylandPlane::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
      {
@@ -431,7 +451,7 @@ index d74268b..3338da5 100644
          wp_presentation_feedback_destroy( pFeedback );
  
          // Nudge so that steamcompmgr releases commits.
-@@ -1925,22 +2023,17 @@ namespace gamescope
+@@ -1925,22 +2030,17 @@ namespace gamescope
      {
          bool bDirty = false;
  
@@ -459,13 +479,18 @@ index d74268b..3338da5 100644
              bDirty = true;
          }
  
-@@ -2276,7 +2369,19 @@ namespace gamescope
+@@ -2276,7 +2376,24 @@ namespace gamescope
  
      IBackendConnector *CWaylandBackend::GetCurrentConnector()
      {
 -        return m_pFocusConnector;
 +        CWaylandConnector *pConnector = m_pFocusConnector;
 +        return pConnector ? pConnector : m_pBaseConnector.load();
++    }
++    libdecor_frame *CWaylandBackend::GetBaseFrame() const
++    {
++        CWaylandConnector *pConnector = m_pBaseConnector;
++        return pConnector ? pConnector->GetPrimaryPlane()->GetFrame() : nullptr;
 +    }
 +    IBackendConnector *CWaylandBackend::GetCurrentMouseConnector()
 +    {
@@ -480,7 +505,7 @@ index d74268b..3338da5 100644
      }
      IBackendConnector *CWaylandBackend::GetConnector( GamescopeScreenType eScreenType )
      {
-@@ -2353,7 +2458,8 @@ namespace gamescope
+@@ -2353,7 +2470,8 @@ namespace gamescope
      std::shared_ptr<IBackendConnector> CWaylandBackend::CreateVirtualConnector( uint64_t ulVirtualConnectorKey )
      {
          std::shared_ptr<CWaylandConnector> pConnector = std::make_shared<CWaylandConnector>( this, ulVirtualConnectorKey );
@@ -490,7 +515,7 @@ index d74268b..3338da5 100644
  
          if ( !pConnector->Init() )
          {
-@@ -2665,12 +2771,14 @@ namespace gamescope
+@@ -2665,12 +2783,14 @@ namespace gamescope
  
          m_uPointerEnterSerial = uSerial;
          m_bMouseEntered = true;
@@ -506,7 +531,7 @@ index d74268b..3338da5 100644
  			return;
  
          m_bMouseEntered = false;
-@@ -2685,12 +2793,14 @@ namespace gamescope
+@@ -2685,12 +2805,14 @@ namespace gamescope
  
          m_uKeyboardEnterSerial = uSerial;
          m_bKeyboardEntered = true;
@@ -522,7 +547,7 @@ index d74268b..3338da5 100644
  			return;
  
          m_bKeyboardEntered = false;
-@@ -2931,6 +3041,13 @@ namespace gamescope
+@@ -2931,6 +3053,13 @@ namespace gamescope
          }
      }
  
@@ -536,7 +561,7 @@ index d74268b..3338da5 100644
      void CWaylandInputThread::HandleKey( uint32_t uKey, bool bPressed )
      {
          if ( m_uKeyModifiers & m_uModMask[ GAMESCOPE_WAYLAND_MOD_META ] )
-@@ -3081,7 +3198,10 @@ namespace gamescope
+@@ -3081,7 +3210,10 @@ namespace gamescope
  		if ( !IsGamescopeToplevel( pSurface ) )
  			return;
  
@@ -548,7 +573,7 @@ index d74268b..3338da5 100644
  		m_bMouseEntered = true;
  		m_uPointerEnterSerial = uSerial;
  
-@@ -3089,10 +3209,14 @@ namespace gamescope
+@@ -3089,10 +3221,14 @@ namespace gamescope
  	}
  	void CWaylandInputThread::Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
  	{
@@ -565,7 +590,7 @@ index d74268b..3338da5 100644
  		m_bMouseEntered = false;
  	}
  	void CWaylandInputThread::Wayland_Pointer_Motion( wl_pointer *pPointer, uint32_t uTime, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
-@@ -3101,10 +3225,8 @@ namespace gamescope
+@@ -3101,10 +3237,8 @@ namespace gamescope
  		if ( !m_bMouseEntered )
  			return;
  
@@ -578,7 +603,7 @@ index d74268b..3338da5 100644
  
          if ( m_pRelativePointer.load() != nullptr )
              return;
-@@ -3117,7 +3239,14 @@ namespace gamescope
+@@ -3117,7 +3251,14 @@ namespace gamescope
              return;
          }
  
@@ -594,7 +619,7 @@ index d74268b..3338da5 100644
          if ( !oState )
              return;
  
-@@ -3139,6 +3268,11 @@ namespace gamescope
+@@ -3139,6 +3280,11 @@ namespace gamescope
          if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
              return;
  
@@ -606,7 +631,7 @@ index d74268b..3338da5 100644
          wlserver_lock();
          wlserver_mousebutton( uButton, uState == WL_POINTER_BUTTON_STATE_PRESSED, ++m_uFakeTimestamp );
          wlserver_unlock();
-@@ -3264,7 +3398,8 @@ namespace gamescope
+@@ -3264,7 +3410,8 @@ namespace gamescope
      }
      void CWaylandInputThread::Wayland_Keyboard_Leave( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface )
      {

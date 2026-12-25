@@ -221,6 +221,23 @@ KDE 的輸出縮放全是 1,不是 KWin 放大。
 - 要移動拖**桌面給的標題列**;遊戲自己畫的「MAPLESTORY CHAT」標題列只移動它在遊戲桌面裡的位置,桌面上看不出來。
 - 開起來是 1:1(字最清楚)。聊天室固定 410×806、遊戲沒宣告可以調整,所以拉大縮小是縮放畫面,不會多顯示內容。
 - 遊戲其他有 owner 的對話框也會自成視窗。
+- 聊天室一直蓋在遊戲上面(桌面上是遊戲的子視窗);遊戲最小化,它也跟著收起來。
+- 開在哪裡由桌面決定,Wayland 程式不能自己指定,KDE 預設放在遊戲正中間。要固定位置就加一條視窗規則,
+  它的視窗類別是 `gamescope-dialog`(遊戲是 `gamescope`)。寫進 `~/.config/kwinrulesrc`(已有規則的話 `count`、`rules` 要接著加),
+  再跑 `qdbus6 org.kde.KWin /KWin reconfigure`:
+  ```ini
+  [General]
+  count=1
+  rules=maple-chat
+
+  [maple-chat]
+  Description=MapleStory chat
+  wmclass=gamescope-dialog
+  wmclassmatch=1
+  position=1500,40
+  positionrule=4
+  ```
+  `positionrule=4` 是「記住」:拖動後,這次登入都開在新位置。KWin 6.6 不會把新位置存回檔案,重新登入會回到 `position`。
 - 遊戲會看到**兩個螢幕**:主螢幕不變,右邊多一個同樣大小的放聊天室。只有一個螢幕時,聊天室在遊戲的座標裡仍蓋住右上角,
   滑鼠移到那裡 wine 會判給聊天室(`WindowFromPoint` 看座標,不看桌面上實際在哪)。
 
