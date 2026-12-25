@@ -1,0 +1,57 @@
+winex11: Let owned popups be managed from the start, on request.
+
+MapleStory's detached chat is an owned popup without a caption, shown with
+SWP_NOACTIVATE.  is_window_managed() takes it for a menu and maps it override
+redirect; it only becomes managed, by way of an unmap and a map, when the user
+clicks it.  A window manager that gives the chat a window of its own
+(gamescope-0004) can't do so before that click.
+
+Menus, combo box lists and tooltips are owned popups as well, but they are all
+made topmost when they are shown (win32u/menu.c, user32/combo.c,
+comctl32/tooltips.c), and the chat is not.  So with
+
+    WINE_X11_MANAGE_OWNED_POPUPS=1
+
+owned popups that are neither topmost, disabled, transparent nor no-activate
+are managed.  The check waits for WS_VISIBLE, as menus are created before they
+are made topmost and a window can't go back to unmanaged.
+
+An environment variable and not a registry key, since it is only right together
+with the gamescope option that tools/gs-run.sh sets at the same time.  Unset,
+nothing changes.
+
+Tested with a Win32 program that opens a layered tool window the way the game
+does: it is mapped managed right away and keeps its host window when clicked;
+a popup menu and a topmost tool window stay unmanaged.
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -400,6 +400,16 @@
+ 
+ 
+ /***********************************************************************
++ *		manage_owned_popups
++ */
++static BOOL manage_owned_popups(void)
++{
++    const char *env = getenv( "WINE_X11_MANAGE_OWNED_POPUPS" );
++    return env && atoi( env );
++}
++
++
++/***********************************************************************
+  *		is_window_managed
+  *
+  * Check if a given window should be managed
+@@ -432,6 +442,10 @@
+     if (ex_style & WS_EX_APPWINDOW) return TRUE;
+     /* windows that own popups are managed */
+     if (has_owned_popups( hwnd )) return TRUE;
++    /* owned popups are managed on request, except for menus, lists and tooltips: those are
++     * topmost, but only once they are shown */
++    if (manage_owned_popups() && (style & WS_VISIBLE) && NtUserGetWindowRelative( hwnd, GW_OWNER ) && !(style & WS_DISABLED) &&
++        !(ex_style & (WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT))) return TRUE;
+     /* default: not managed */
+     return FALSE;
+ }

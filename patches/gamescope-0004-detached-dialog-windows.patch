@@ -30,18 +30,27 @@ single g_nOutputWidth/Height:
 - It does not drive refresh rate, vblank timing, fullscreen state, relative
   mouse mode or screenshots, and never takes the full composite path (whose
   images are the size of the main output): no FSR/NIS or HDR conversion.
-- It is kept inside the X screen even when it isn't focused.  X confines the
-  pointer to the screen, so clicks on a part outside of it would miss.
 - Input method windows are only drawn on the output being typed into,
   clamped to it (goes on top of gamescope-0001).
+
+The dialogs also get a monitor of their own in X, right of the main one and of
+the same size, by means of a second wl_output for Xwayland (wlr_output_layout,
+xdg-output), and are kept on it.  They used to stay on top of the game in X
+coordinates: the host sent the pointer to the game, but Win32 looks for the
+window under the cursor by position and found the chat.  This is also how it
+works on Windows, where the chat is dragged to a free part of the desktop.
+ctx->root_width now is the width of the main monitor, so nothing changes for
+the game: wine reports the same primary monitor, also after a mode change.
 
 Tested in a virtual KWin (kwin_wayland --virtual, input through
 org_kde_kwin_fake_input) with two X windows that have the hints of the game
 and its chat: click coordinates and key target in both, including where the
 two overlap in X; window resized by the client and by the host; output scale
 1.5; close, reopen; 40 open/close cycles with concurrent input under
-AddressSanitizer.  Without the option, events and output are the same as
-before the patch.
+AddressSanitizer.  A Win32 program that opens the same kind of windows, run by
+wine, has WindowFromPoint() return the game where the chat used to be, and
+keeps menus and tooltips in the game.  Without the option, events and output
+are the same as before the patch.
 
 Known: a click in the same millisecond as the pointer entering the other
 window is lost.
@@ -625,7 +634,7 @@ index eef4264..ec9bc05 100644
  	"                                 If this is not set, and there is a HDR client, it will be tonemapped SDR.\n"
  	"  --sdr-gamut-wideness           Set the 'wideness' of the gamut for SDR comment. 0 - 1.\n"
 diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
-index ea52ab5..9529617 100644
+index ea52ab5..9f7e7d8 100644
 --- a/src/steamcompmgr.cpp
 +++ b/src/steamcompmgr.cpp
 @@ -1952,14 +1952,45 @@ window_is_fullscreen( steamcompmgr_win_t *w )
@@ -780,7 +789,7 @@ index ea52ab5..9529617 100644
  	bool localGameFocused = false;
  	steamcompmgr_win_t *focus = NULL, *override_focus = NULL;
  
-@@ -4887,19 +4983,22 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
+@@ -4887,29 +4983,48 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
  	else if ( pFirstMapped != inputFocus )
  		inputFocus->Raise();
  
@@ -796,8 +805,9 @@ index ea52ab5..9529617 100644
 -	XWindowAttributes placeAttr;
 -	if ( !w->placed && !bDragging && !win_is_override_redirect( w ) &&
 -	     XGetWindowAttributes( ctx->dpy, w->xwayland().id, &placeAttr ) )
-+	auto place_window = [ctx]( steamcompmgr_win_t *w )
++	auto place_window = [ctx]( steamcompmgr_win_t *w, int nMonitorX = 0 )
  	{
+-		const focus_placement_t place = focus_placement( placeAttr.x, placeAttr.y, placeAttr.width, placeAttr.height, ctx->root_width, ctx->root_height );
 +		wlserver_lock();
 +		bool bDragging = wlserver.drag_anchor.surface && wlserver.drag_anchor.surface == w->main_surface();
 +		wlserver_unlock();
@@ -807,29 +817,38 @@ index ea52ab5..9529617 100644
 +		     !XGetWindowAttributes( ctx->dpy, w->xwayland().id, &placeAttr ) )
 +			return;
 +
- 		const focus_placement_t place = focus_placement( placeAttr.x, placeAttr.y, placeAttr.width, placeAttr.height, ctx->root_width, ctx->root_height );
++		const focus_placement_t place = focus_placement( placeAttr.x - nMonitorX, placeAttr.y, placeAttr.width, placeAttr.height, ctx->root_width, ctx->root_height );
  
  		xwm_log.debugf( "placement: win 0x%x at %d,%d %dx%d on %dx%d -> %d,%d",
-@@ -4910,6 +5009,18 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
- 			XMoveWindow(ctx->dpy, w->xwayland().id, place.x, place.y);
+ 				w->id(), placeAttr.x, placeAttr.y, placeAttr.width, placeAttr.height,
+ 				ctx->root_width, ctx->root_height, place.x, place.y );
+ 
+-		if ( place.x != placeAttr.x || place.y != placeAttr.y )
+-			XMoveWindow(ctx->dpy, w->xwayland().id, place.x, place.y);
++		if ( nMonitorX + place.x != placeAttr.x || place.y != placeAttr.y )
++			XMoveWindow(ctx->dpy, w->xwayland().id, nMonitorX + place.x, place.y);
  
  		w->placed = true;
 +	};
 +
 +	place_window( w );
 +
-+	// These take the pointer without being the focus window.
++	// These take the pointer without being the focus window, and have a monitor of their own.
++	// Always keep them on it, if they cover the game in X they get its clicks.
 +	if ( gamescope::cv_backend_virtual_connector_strategy == gamescope::VirtualConnectorStrategies::PerDialog )
 +	{
 +		for ( steamcompmgr_win_t *dialog = ctx->list; dialog; dialog = dialog->xwayland().next )
 +		{
 +			if ( dialog->xwayland().a.map_state == IsViewable && win_is_detached_dialog( dialog ) )
-+				place_window( dialog );
++			{
++				dialog->placed = false;
++				place_window( dialog, ctx->root_width );
++			}
 +		}
  	}
  
  	if ( win_has_game_id( w ) )
-@@ -5226,6 +5337,10 @@ determine_and_apply_focus( global_focus_t *pFocus )
+@@ -5226,6 +5341,10 @@ determine_and_apply_focus( global_focus_t *pFocus )
  
  	pick_decoration_windows( pFocus );
  
@@ -840,7 +859,16 @@ index ea52ab5..9529617 100644
  	bool bUseOverlay = gamescope::VirtualConnectorIsSingleOutput() || gamescope::VirtualConnectorKeyIsSteam( pFocus->ulVirtualFocusKey );
  	if ( !bUseOverlay )
  	{
-@@ -6474,7 +6589,7 @@ handle_wl_surface_id(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t surfac
+@@ -6156,7 +6275,7 @@ configure_win(xwayland_ctx_t *ctx, XConfigureEvent *ce)
+ 	{
+ 		if (ce->window == ctx->root)
+ 		{
+-			ctx->root_width = ce->width;
++			ctx->root_width = ctx->xwayland_server->main_monitor_width( ce->width );
+ 			ctx->root_height = ce->height;
+ 			MakeFocusDirty();
+ 
+@@ -6474,7 +6593,7 @@ handle_wl_surface_id(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t surfac
  	{
  		// If we already focused on our side and are handling this late,
  		// let wayland know now.
@@ -849,7 +877,16 @@ index ea52ab5..9529617 100644
  			wlserver_mousefocus( main_surface, INT32_MAX, INT32_MAX );
  
  		steamcompmgr_win_t *keyboardFocusWindow = pCurrentFocus->inputFocusWindow;
-@@ -10572,10 +10687,20 @@ steamcompmgr_main(int argc, char **argv)
+@@ -9118,7 +9237,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
+ 	ctx->atoms.wm_protocols = XInternAtom(ctx->dpy, "WM_PROTOCOLS", false);
+ 	ctx->atoms.wm_delete_window = XInternAtom(ctx->dpy, "WM_DELETE_WINDOW", false);
+ 
+-	ctx->root_width = DisplayWidth(ctx->dpy, ctx->scr);
++	ctx->root_width = ctx->xwayland_server->main_monitor_width( DisplayWidth(ctx->dpy, ctx->scr) );
+ 	ctx->root_height = DisplayHeight(ctx->dpy, ctx->scr);
+ 
+ 	ctx->allDamage = None;
+@@ -10572,10 +10691,20 @@ steamcompmgr_main(int argc, char **argv)
  		if ( cv_adaptive_sync_ignore_overlay )
  			nIgnoredOverlayRepaints = 0;
  
@@ -870,7 +907,7 @@ index ea52ab5..9529617 100644
  			const UpscaleSettings_t upscaleSettings = GetUpscaleSettings(
  				window_is_steam( pPaintFocus->focusWindow ),
  				g_wantedUpscaleFilter,
-@@ -10618,9 +10743,6 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10618,9 +10747,6 @@ steamcompmgr_main(int argc, char **argv)
  
  			// If we are running behind, allow tearing.
  
@@ -916,3 +953,93 @@ index 66022d7..d94a74e 100644
  		}
  	}
  };
+diff --git a/src/wlserver.cpp b/src/wlserver.cpp
+index 9655dfd..4f9979f 100644
+--- a/src/wlserver.cpp
++++ b/src/wlserver.cpp
+@@ -33,6 +33,8 @@
+ #include <wlr/interfaces/wlr_keyboard.h>
+ #include <wlr/render/wlr_renderer.h>
+ #include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/types/wlr_xdg_output_v1.h>
+ #include <wlr/types/wlr_keyboard.h>
+ #include <wlr/types/wlr_keyboard_group.h>
+ #include <wlr/types/wlr_pointer.h>
+@@ -1766,7 +1768,7 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
+ 	for (size_t i = 0; i < wlserver.wlr.xwayland_servers.size(); i++) {
+ 		gamescope_xwayland_server_t *server = wlserver.wlr.xwayland_servers[i].get();
+ 		if (server && server->get_client() == client)
+-			return server->get_output() == output;
++			return server->get_output() == output || server->get_dialog_output() == output;
+ 	}
+ 
+ 	if (wlserver.wlr.xwayland_servers.empty())
+@@ -1919,6 +1921,36 @@ gamescope_xwayland_server_t::gamescope_xwayland_server_t(wl_display *display, in
+ 	update_output_info();
+ 
+ 	wlr_output_create_global(output, wlserver.display);
++
++	// Detached dialogs live on a monitor of their own, right of the main one, so that they
++	// don't cover the game in X either.
++	if ( gamescope::cv_backend_virtual_connector_strategy == gamescope::VirtualConnectorStrategies::PerDialog )
++	{
++		dialog_output = wlr_headless_add_output(wlserver.wlr.headless_backend, width, height);
++		wlr_output_set_name(dialog_output, "gamescope-dialogs");
++
++		struct wlr_output_state state;
++		wlr_output_state_init(&state);
++		wlr_output_state_set_enabled(&state, true);
++		wlr_output_state_set_custom_mode(&state, width, height, refresh);
++		if (!wlr_output_commit_state(dialog_output, &state))
++		{
++			wl_log.errorf("Failed to commit headless output");
++			abort();
++		}
++		wlr_output_state_finish(&state);
++
++		output_layout = wlr_output_layout_create(wlserver.display);
++		wlr_output_layout_add(output_layout, output, 0, 0);
++		wlr_output_layout_add_auto(output_layout, dialog_output); // Right of it, also after a mode change.
++		wlr_xdg_output_manager_v1_create(wlserver.display, output_layout);
++	}
++}
++
++// The X screen is as wide as all monitors together.
++int gamescope_xwayland_server_t::main_monitor_width( int nRootWidth ) const
++{
++	return dialog_output ? output->width : nRootWidth;
+ }
+ 
+ gamescope_xwayland_server_t::~gamescope_xwayland_server_t()
+@@ -1936,6 +1968,8 @@ gamescope_xwayland_server_t::~gamescope_xwayland_server_t()
+ 	wlr_xwayland_server_destroy(xwayland_server);
+ 	xwayland_server = nullptr;
+ 
++	if (dialog_output)
++		wlr_output_destroy(dialog_output);
+ 	wlr_output_destroy(output);
+ 	delete output_state;	
+ }
+diff --git a/src/wlserver.hpp b/src/wlserver.hpp
+index 79a0723..cde0a85 100644
+--- a/src/wlserver.hpp
++++ b/src/wlserver.hpp
+@@ -86,6 +86,8 @@ public:
+ 
+ 	struct wl_client *get_client();
+ 	struct wlr_output *get_output();
++	struct wlr_output *get_dialog_output() { return dialog_output; }
++	int main_monitor_width( int nRootWidth ) const;
+ 	struct wlr_output_state *get_output_state();
+ 
+ 	void update_output_info();
+@@ -98,6 +100,8 @@ private:
+ 
+ 	struct wlr_output *output = nullptr;
+ 	struct wlr_output_state *output_state = nullptr;
++	struct wlr_output *dialog_output = nullptr;
++	struct wlr_output_layout *output_layout = nullptr;
+ 
+ 	std::unordered_map<uint32_t, wlserver_content_override *> content_overrides;
+ 

@@ -38,6 +38,7 @@ GS_ARGS=${GS_ARGS:-$(game_size)}
 if [ "${MAPLE_DETACH_CHAT:-0}" = 1 ]; then
     if [ -n "${WAYLAND_DISPLAY:-}" ] && [[ $(gamescope --help 2>&1) == *PerDialog* ]]; then
         GS_ARGS+=" --virtual-connector-strategy PerDialog"
+        export WINE_X11_MANAGE_OWNED_POPUPS=1      # runner 的 0014:聊天室一打開就是獨立視窗,不用先點一下
     else
         echo "提示:MAPLE_DETACH_CHAT=1 需要 Wayland 桌面和 build/build-gamescope.sh 建的 gamescope(含 gamescope-0004),這次照舊" >&2
     fi
