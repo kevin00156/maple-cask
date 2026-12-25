@@ -34,6 +34,14 @@ game_size() {
     [ -n "$w" ] && [ -n "$h" ] && echo "-w 1920 -h 1080 -W $((16#$w)) -H $((16#$h))" || echo "-W 1366 -H 768"
 }
 GS_ARGS=${GS_ARGS:-$(game_size)}
+# 聊天室獨立視窗(MC-34):要 gamescope-0004 與 Wayland 桌面,缺了就照舊畫在遊戲裡,不擋開遊戲
+if [ "${MAPLE_DETACH_CHAT:-0}" = 1 ]; then
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [[ $(gamescope --help 2>&1) == *PerDialog* ]]; then
+        GS_ARGS+=" --virtual-connector-strategy PerDialog"
+    else
+        echo "提示:MAPLE_DETACH_CHAT=1 需要 Wayland 桌面和 build/build-gamescope.sh 建的 gamescope(含 gamescope-0004),這次照舊" >&2
+    fi
+fi
 echo "gamescope $GS_ARGS"
 export MAPLE_LOG=${MAPLE_LOG:-$CACHE/gs-$(date +%m%d-%H%M%S).log}
 echo "log → $MAPLE_LOG"
