@@ -1,0 +1,1110 @@
+From: kevin <contact@qazsskevin.org>
+Subject: [PATCH] steamcompmgr, wayland: give owned dialogs a host window of their own
+
+Adds a virtual connector strategy, PerDialog: a managed window that is a
+dialog, with an owner that is on screen, gets a connector (and so a host
+window) of its own.  Everything else shares the 0th connector and behaves
+as with SingleApplication, which stays the default.
+
+MapleStory's "show chat outside the screen" is such a window: a 410x806
+dialog with its own swapchain, transient for the game.  On Windows it can
+be put next to the game; gamescope composites it back on top.
+
+The Wayland backend had virtual connectors but was not usable with more
+than one window.  What this fixes, mostly for PerWindow as well:
+
+- The input connector was the last one created.  Follow the host's
+  wl_keyboard/wl_pointer enter instead, keyboard and pointer separately, so
+  that hovering is enough to aim the pointer before a click.
+- Destroying a connector left dangling pointers behind: presentation
+  feedbacks still in flight, and the input thread's cursor surface.  A
+  leave for a destroyed surface was ignored, leaving keys held.
+- A forced repaint only reached the first connector.
+
+Only for the dialogs of PerDialog, as the rest of gamescope still assumes a
+single g_nOutputWidth/Height:
+
+- The connector has its own size.  It starts out as, and follows, the size
+  of the window in pixels (1:1); the user can resize it and it scales.
+- Closing it sends WM_DELETE_WINDOW rather than SIGTERM to all of gamescope.
+- It does not drive refresh rate, vblank timing, fullscreen state, relative
+  mouse mode or screenshots, and never takes the full composite path (whose
+  images are the size of the main output): no FSR/NIS or HDR conversion.
+- Its host window is a child of the game's (xdg_toplevel.set_parent), which
+  keeps it above the game, and has the app id gamescope-dialog.  Where it opens
+  is up to the host; with an app id of its own a window rule can decide that.
+- Input method windows are only drawn on the output being typed into,
+  clamped to it (goes on top of gamescope-0001).
+
+The dialogs also get a monitor of their own in X, right of the main one and of
+the same size, by means of a second wl_output for Xwayland (wlr_output_layout,
+xdg-output), and are kept on it.  They used to stay on top of the game in X
+coordinates: the host sent the pointer to the game, but Win32 looks for the
+window under the cursor by position and found the chat.  This is also how it
+works on Windows, where the chat is dragged to a free part of the desktop.
+ctx->root_width now is the width of the main monitor, so nothing changes for
+the game: wine reports the same primary monitor, also after a mode change.
+
+Two bugs of gamescope itself that this runs into:
+
+- MapNotify's override_redirect was ignored.  wine creates the chat override
+  redirect and changes that right before mapping it, which has no event of its
+  own, so the chat was never taken for a managed window unless a
+  ConfigureNotify happened to follow.
+- A layer that is entirely off the output was counted as handed to the host
+  without being attached.  The host never released it, the client ran out of
+  swapchain images and hung, and the game with it as both share a device.
+
+Tested in a virtual KWin (kwin_wayland --virtual, input through
+org_kde_kwin_fake_input) with two X windows that have the hints of the game
+and its chat: click coordinates and key target in both, including where the
+two overlap in X; window resized by the client and by the host; output scale
+1.5; close, reopen; 40 open/close cycles with concurrent input under
+AddressSanitizer.  A Win32 program that opens the same kind of windows, run by
+wine, has WindowFromPoint() return the game where the chat used to be, and
+keeps menus and tooltips in the game.  A D3D11 program with a swapchain in each
+window keeps presenting to both, wherever the second one is and whether it is
+detached or not.  Without the option, events are the same as before the patch.
+
+Known: a click in the same millisecond as the pointer entering the other
+window is lost.
+---
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+index d74268b..f6aa78d 100644
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -147,10 +147,10 @@ namespace gamescope
+         uint32_t uFractionalScale;
+     };
+ 
+-    inline std::optional<WaylandPlaneState> ClipPlane( const WaylandPlaneState &state )
++    inline std::optional<WaylandPlaneState> ClipPlane( const WaylandPlaneState &state, uint32_t uOutputWidth, uint32_t uOutputHeight )
+     {
+-        int32_t nClippedDstWidth  = std::min<int32_t>( g_nOutputWidth,  state.nDstWidth  + state.nDestX ) - state.nDestX;
+-        int32_t nClippedDstHeight = std::min<int32_t>( g_nOutputHeight, state.nDstHeight + state.nDestY ) - state.nDestY;
++        int32_t nClippedDstWidth  = std::min<int32_t>( uOutputWidth,  state.nDstWidth  + state.nDestX ) - state.nDestX;
++        int32_t nClippedDstHeight = std::min<int32_t>( uOutputHeight, state.nDstHeight + state.nDestY ) - state.nDestY;
+ 
+         // A plane that starts past the edge of the output clips away to nothing.
+         // Viewport source and destination sizes must be positive, so present no buffer at all.
+@@ -221,8 +221,10 @@ namespace gamescope
+ 
+         void CommitLibDecor( libdecor_configuration *pConfiguration );
+         void Commit();
++        void RequestDecorCommit() { m_bNeedsDecorCommit = true; }
+ 
+         wl_surface *GetSurface() const { return m_pSurface; }
++        CWaylandConnector *GetConnector() const { return m_pConnector; }
+         libdecor_frame *GetFrame() const { return m_pFrame; }
+         xdg_toplevel *GetXdgToplevel() const;
+ 
+@@ -297,6 +299,7 @@ namespace gamescope
+         libdecor_frame *m_pFrame = nullptr;
+         libdecor_window_state m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
+         std::vector<wl_output *> m_pOutputs;
++        std::unordered_set<struct wp_presentation_feedback *> m_pPendingFeedbacks;
+         bool m_bNeedsDecorCommit = false;
+         uint32_t m_uFractionalScale = 120;
+         bool m_bHasRecievedScale = false;
+@@ -407,6 +410,11 @@ namespace gamescope
+         void SetFullscreen( bool bFullscreen ); // Thread safe, can be called from the input thread.
+         void UpdateFullscreenState();
+ 
++        // PerDialog: this connector shows one dialog in a host window sized to it.
++        bool IsDetached() const { return m_bDetached; }
++        CWaylandPlane *GetPrimaryPlane() { return &m_Planes[0]; }
++        uint32_t &OutputWidth()  { return m_bDetached ? m_uDetachedWidth  : g_nOutputWidth; }
++        uint32_t &OutputHeight() { return m_bDetached ? m_uDetachedHeight : g_nOutputHeight; }
+ 
+         bool HostCompositorIsCurrentlyVRR() const { return m_bHostCompositorIsCurrentlyVRR; }
+         void SetHostCompositorIsCurrentlyVRR( bool bActive ) { m_bHostCompositorIsCurrentlyVRR = bActive; }
+@@ -419,6 +427,9 @@ namespace gamescope
+ 
+         virtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync ) override;
+ 
++        virtual std::optional<glm::uvec2> GetDetachedOutputSize() const override;
++        virtual void SetDetachedContentSize( glm::uvec2 uvecSize ) override;
++
+         virtual gamescope::GamescopeScreenType GetScreenType() const override;
+         virtual GamescopePanelOrientation GetCurrentOrientation() const override;
+         virtual bool SupportsHDR() const override;
+@@ -469,6 +480,11 @@ namespace gamescope
+ 
+         friend CWaylandPlane;
+ 
++        const bool m_bDetached = false;
++        glm::uvec2 m_uvecDetachedContentSize{};
++        uint32_t m_uDetachedWidth = 0;
++        uint32_t m_uDetachedHeight = 0;
++
+         BackendConnectorHDRInfo m_HDRInfo{};
+         uint32_t m_uReferenceLuminance = 203;
+         uint32_t m_uMaxTargetLuminance = 203;
+@@ -530,6 +546,7 @@ namespace gamescope
+         std::shared_ptr<T> QueueLaunder( T* pObject );
+ 
+         void SetRelativePointer( bool bRelative );
++        void OnSurfaceDestroyed( wl_surface *pSurface );
+ 
+     private:
+ 
+@@ -566,7 +583,10 @@ namespace gamescope
+         double m_flScrollAccum[2] = { 0.0, 0.0 };
+         uint32_t m_uAxisSource = WL_POINTER_AXIS_SOURCE_WHEEL;
+ 
++		std::mutex m_CursorSurfaceLock;
+ 		wl_surface *m_pCurrentCursorSurface = nullptr;
++		wl_fixed_t m_fLastCursorX = 0;
++		wl_fixed_t m_fLastCursorY = 0;
+ 
+         std::optional<wl_fixed_t> m_ofPendingCursorX;
+         std::optional<wl_fixed_t> m_ofPendingCursorY;
+@@ -668,6 +688,8 @@ namespace gamescope
+         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
+ 
+         virtual IBackendConnector *GetCurrentConnector() override;
++        virtual IBackendConnector *GetCurrentMouseConnector() override;
++        libdecor_frame *GetBaseFrame() const;
+         virtual IBackendConnector *GetConnector( GamescopeScreenType eScreenType ) override;
+ 
+         virtual bool SupportsPlaneHardwareCursor() const override;
+@@ -733,9 +755,15 @@ namespace gamescope
+         wl_region *GetFullRegion() const { return m_pFullRegion; }
+         CWaylandFb *GetBlackFb() const { return m_BlackFb.get(); }
+ 
+-        void OnConnectorDestroyed( CWaylandConnector *pConnector )
++        void OnConnectorDestroyed( CWaylandConnector *pConnector, wl_surface *pSurface )
+         {
+-            m_pFocusConnector.compare_exchange_strong( pConnector, nullptr );
++            m_InputThread.OnSurfaceDestroyed( pSurface );
++
++            for ( std::atomic<CWaylandConnector *> *pSlot : { &m_pBaseConnector, &m_pFocusConnector, &m_pMouseConnector } )
++            {
++                CWaylandConnector *pExpected = pConnector;
++                pSlot->compare_exchange_strong( pExpected, nullptr );
++            }
+         }
+ 
+     private:
+@@ -808,7 +836,10 @@ namespace gamescope
+         xdg_toplevel_icon_manager_v1 *m_pToplevelIconManager = nullptr;
+ 
+         // TODO: Restructure and remove the need for this.
+-        std::atomic<CWaylandConnector *> m_pFocusConnector;
++        std::atomic<CWaylandConnector *> m_pBaseConnector;  // Last one made that isn't detached.
++        std::atomic<CWaylandConnector *> m_pFocusConnector; // Has the host's keyboard focus.
++        std::atomic<CWaylandConnector *> m_pMouseConnector; // Has the host's pointer.
++        void SetInputConnector( std::atomic<CWaylandConnector *> &pSlot, wl_surface *pSurface );
+ 
+         wl_data_device_manager *m_pDataDeviceManager = nullptr;
+         wl_data_device *m_pDataDevice = nullptr;
+@@ -988,14 +1019,44 @@ namespace gamescope
+     CWaylandConnector::CWaylandConnector( CWaylandBackend *pBackend, uint64_t ulVirtualConnectorKey )
+         : CBaseBackendConnector{ ulVirtualConnectorKey }
+         , m_pBackend( pBackend )
++        , m_bDetached( ulVirtualConnectorKey != 0 && cv_backend_virtual_connector_strategy == VirtualConnectorStrategies::PerDialog )
+         , m_Planes{ this, this, this, this, this, this, this, this, this }
+     {
+         m_HDRInfo.bAlwaysPatchEdid = true;
++
++        // Size it before the host first hears about it, a late resize races with its configures.
++        if ( m_bDetached )
++        {
++            m_uvecDetachedContentSize = get_detached_dialog_size( ulVirtualConnectorKey ).value_or( glm::uvec2{ g_nOutputWidth, g_nOutputHeight } );
++            m_uDetachedWidth = m_uvecDetachedContentSize.x;
++            m_uDetachedHeight = m_uvecDetachedContentSize.y;
++        }
+     }
+ 
+     CWaylandConnector::~CWaylandConnector()
+     {
+-        m_pBackend->OnConnectorDestroyed( this );
++        m_pBackend->OnConnectorDestroyed( this, m_Planes[0].GetSurface() );
++    }
++
++    std::optional<glm::uvec2> CWaylandConnector::GetDetachedOutputSize() const
++    {
++        if ( !m_bDetached )
++            return std::nullopt;
++
++        return glm::uvec2{ m_uDetachedWidth, m_uDetachedHeight };
++    }
++
++    void CWaylandConnector::SetDetachedContentSize( glm::uvec2 uvecSize )
++    {
++        // Only follow the window when it changes, the user may have resized ours.
++        if ( !m_bDetached || uvecSize == m_uvecDetachedContentSize )
++            return;
++
++        m_uvecDetachedContentSize = uvecSize;
++        m_uDetachedWidth = uvecSize.x;
++        m_uDetachedHeight = uvecSize.y;
++        m_Planes[0].RequestDecorCommit();
++        force_repaint();
+     }
+ 
+     bool CWaylandConnector::UpdateEdid()
+@@ -1014,7 +1075,7 @@ namespace gamescope
+                 return false;
+         }
+ 
+-        if ( g_bFullscreen )
++        if ( g_bFullscreen && !m_bDetached )
+         {
+             m_bDesiredFullscreenState = true;
+             g_bFullscreen = false;
+@@ -1037,6 +1098,10 @@ namespace gamescope
+ 
+     void CWaylandConnector::UpdateFullscreenState()
+     {
++        // g_bFullscreen is about the main window.
++        if ( m_bDetached )
++            return;
++
+         if ( !m_bVisible )
+             g_bFullscreen = false;
+ 
+@@ -1089,6 +1154,10 @@ namespace gamescope
+ 
+             bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
+ 
++            // The composite images are the size of the main output, leave the scaling to the host.
++            if ( m_bDetached )
++                bNeedsFullComposite = false;
++
+             if ( !bNeedsFullComposite )
+             {
+                 bool bNeedsBacking = true;
+@@ -1113,8 +1182,8 @@ namespace gamescope
+                             .pBuffer     = m_pBackend->GetBlackFb()->GetHostBuffer(),
+                             .flSrcWidth  = 1.0,
+                             .flSrcHeight = 1.0,
+-                            .nDstWidth   = int32_t( g_nOutputWidth ),
+-                            .nDstHeight  = int32_t( g_nOutputHeight ),
++                            .nDstWidth   = int32_t( OutputWidth() ),
++                            .nDstHeight  = int32_t( OutputHeight() ),
+                             .eColorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU,
+                             .bOpaque     = true,
+                             .uFractionalScale = pPlane->GetScale(),
+@@ -1161,8 +1230,12 @@ namespace gamescope
+ 
+         wl_display_flush( m_pBackend->GetDisplay() );
+ 
+-        GetVBlankTimer().UpdateWasCompositing( bNeedsFullComposite );
+-        GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
++        // The main window paces us.
++        if ( !m_bDetached )
++        {
++            GetVBlankTimer().UpdateWasCompositing( bNeedsFullComposite );
++            GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
++        }
+ 
+         m_pBackend->PollState();
+ 
+@@ -1244,6 +1317,9 @@ namespace gamescope
+     void CWaylandConnector::SetRelativeMouseMode( bool bRelative )
+     {
+         // TODO: Do more tracking across multiple connectors, and activity here if we ever want to use this.
++        if ( m_bDetached )
++            return;
++
+         m_pBackend->SetRelativeMouseMode( m_Planes[0].GetSurface(), bRelative );
+     }
+     void CWaylandConnector::SetVisible( bool bVisible )
+@@ -1355,6 +1431,10 @@ namespace gamescope
+ 
+         m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
+         m_pOutputs.clear();
++        // These point back at us, and a window can go away with a present still in flight.
++        for ( struct wp_presentation_feedback *pFeedback : m_pPendingFeedbacks )
++            wp_presentation_feedback_destroy( pFeedback );
++        m_pPendingFeedbacks.clear();
+         m_bNeedsDecorCommit = false;
+ 
+         m_oCurrentPlaneState = std::nullopt;
+@@ -1420,8 +1500,13 @@ namespace gamescope
+ 			wl_proxy_set_tag( (wl_proxy *)m_pSurface, &GAMESCOPE_toplevel_tag );
+             m_pFrame = libdecor_decorate( m_pBackend->GetLibDecor(), m_pSurface, &s_LibDecorFrameInterface, this );
+             libdecor_frame_set_title( m_pFrame, "Gamescope" );
+-            libdecor_frame_set_app_id( m_pFrame, "gamescope" );
++            // Dialogs have their own, so that the host's window rules can tell them from the game.
++            libdecor_frame_set_app_id( m_pFrame, m_pConnector->IsDetached() ? "gamescope-dialog" : "gamescope" );
+             libdecor_frame_map( m_pFrame );
++
++            // Keeps them above the game. Needs the toplevel that mapping makes.
++            if ( m_pConnector->IsDetached() )
++                libdecor_frame_set_parent( m_pFrame, m_pBackend->GetBaseFrame() );
+         }
+         else
+         {
+@@ -1465,6 +1550,7 @@ namespace gamescope
+             {
+                 struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_pSurface );
+                 wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
++                m_pPendingFeedbacks.insert( pFeedback );
+             }
+ 
+             if ( m_pWPColorManagedSurface )
+@@ -1616,8 +1702,8 @@ namespace gamescope
+     {
+         int32_t uScale = GetScale();
+         libdecor_state *pState = libdecor_state_new(
+-            WaylandScaleToLogical( g_nOutputWidth, uScale ),
+-            WaylandScaleToLogical( g_nOutputHeight, uScale ) );
++            WaylandScaleToLogical( m_pConnector->OutputWidth(), uScale ),
++            WaylandScaleToLogical( m_pConnector->OutputHeight(), uScale ) );
+         libdecor_frame_commit( m_pFrame, pState, pConfiguration );
+         libdecor_state_free( pState );
+     }
+@@ -1648,9 +1734,7 @@ namespace gamescope
+ 
+         if ( pBuffer )
+         {
+-            pWaylandFb->OnCompositorAcquire();
+-
+-            Present(
++            std::optional<WaylandPlaneState> oState =
+                 ClipPlane( WaylandPlaneState
+                 {
+                     .pBuffer     = pBuffer,
+@@ -1666,7 +1750,13 @@ namespace gamescope
+                     .pHDRMetadata = pLayer->hdr_metadata_blob,
+                     .bOpaque     = pLayer->zpos == g_zposBase,
+                     .uFractionalScale = GetScale(),
+-                } ) );
++                }, m_pConnector->OutputWidth(), m_pConnector->OutputHeight() );
++
++            // Clipped away: the host never gets this buffer, so it would never release it either.
++            if ( oState )
++                pWaylandFb->OnCompositorAcquire();
++
++            Present( oState );
+         }
+         else
+         {
+@@ -1676,7 +1766,8 @@ namespace gamescope
+ 
+     void CWaylandPlane::UpdateVRRRefreshRate()
+     {
+-        if ( m_pParent )
++        // g_nOutputRefresh follows the main window, dialogs may be on another monitor.
++        if ( m_pParent || m_pConnector->IsDetached() )
+             return;
+ 
+         if ( !m_pConnector->HostCompositorIsCurrentlyVRR() )
+@@ -1732,15 +1823,11 @@ namespace gamescope
+         int nWidth, nHeight;
+         if ( !libdecor_configuration_get_content_size( pConfiguration, m_pFrame, &nWidth, &nHeight ) )
+         {
+-            // XXX(virtual connector): Move g_nOutputWidth etc to connector.
+-            // Right now we are doubling this up when we should not be.
+-            //
+-            // Which is causing problems.
+-            nWidth  = WaylandScaleToLogical( g_nOutputWidth, uScale );
+-            nHeight = WaylandScaleToLogical( g_nOutputHeight, uScale );
++            nWidth  = WaylandScaleToLogical( m_pConnector->OutputWidth(), uScale );
++            nHeight = WaylandScaleToLogical( m_pConnector->OutputHeight(), uScale );
+         }
+-        g_nOutputWidth  = WaylandScaleToPhysical( nWidth, uScale );
+-        g_nOutputHeight = WaylandScaleToPhysical( nHeight, uScale );
++        m_pConnector->OutputWidth()  = WaylandScaleToPhysical( nWidth, uScale );
++        m_pConnector->OutputHeight() = WaylandScaleToPhysical( nHeight, uScale );
+ 
+         CommitLibDecor( pConfiguration );
+ 
+@@ -1748,6 +1835,14 @@ namespace gamescope
+ 	}
+     void CWaylandPlane::LibDecor_Frame_Close( libdecor_frame *pFrame )
+     {
++        // Closing a dialog is up to the dialog.
++        if ( m_pConnector->IsDetached() )
++        {
++            close_virtual_connector_key( m_pConnector->GetVirtualConnectorKey() );
++            nudge_steamcompmgr();
++            return;
++        }
++
+         raise( SIGTERM );
+     }
+     void CWaylandPlane::LibDecor_Frame_Commit( libdecor_frame *pFrame )
+@@ -1764,6 +1859,15 @@ namespace gamescope
+     }
+     void CWaylandPlane::Wayland_PresentationFeedback_Presented( struct wp_presentation_feedback *pFeedback, uint32_t uTVSecHi, uint32_t uTVSecLo, uint32_t uTVNSec, uint32_t uRefreshCycle, uint32_t uSeqHi, uint32_t uSeqLo, uint32_t uFlags )
+     {
++        m_pPendingFeedbacks.erase( pFeedback );
++
++        if ( m_pConnector->IsDetached() )
++        {
++            wp_presentation_feedback_destroy( pFeedback );
++            nudge_steamcompmgr();
++            return;
++        }
++
+         uint64_t ulTime = ( ( ( uint64_t( uTVSecHi ) << 32ul ) | uTVSecLo ) * 1'000'000'000lu ) +
+                           ( uint64_t( uTVNSec ) );
+ 
+@@ -1793,6 +1897,7 @@ namespace gamescope
+     }
+     void CWaylandPlane::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
+     {
++        m_pPendingFeedbacks.erase( pFeedback );
+         wp_presentation_feedback_destroy( pFeedback );
+ 
+         // Nudge so that steamcompmgr releases commits.
+@@ -1925,22 +2030,17 @@ namespace gamescope
+     {
+         bool bDirty = false;
+ 
+-        static uint32_t s_uGlobalFractionalScale = 120;
+-        if ( s_uGlobalFractionalScale != uScale )
++        if ( m_uFractionalScale != uScale )
+         {
+             if ( m_bHasRecievedScale )
+             {
+-                g_nOutputWidth  = ( g_nOutputWidth  * uScale ) / m_uFractionalScale;
+-                g_nOutputHeight = ( g_nOutputHeight * uScale ) / m_uFractionalScale;
++                m_pConnector->OutputWidth()  = ( m_pConnector->OutputWidth()  * uScale ) / m_uFractionalScale;
++                m_pConnector->OutputHeight() = ( m_pConnector->OutputHeight() * uScale ) / m_uFractionalScale;
+             }
+ 
+-            s_uGlobalFractionalScale = uScale;
+-            bDirty = true;
+-        }
+-
+-        if ( m_uFractionalScale != uScale )
+-        {
+             m_uFractionalScale = uScale;
++            // Dialogs start out at the size of their window in pixels, whatever the scale turns out to be.
++            m_bNeedsDecorCommit |= m_pConnector->IsDetached();
+             bDirty = true;
+         }
+ 
+@@ -2276,7 +2376,24 @@ namespace gamescope
+ 
+     IBackendConnector *CWaylandBackend::GetCurrentConnector()
+     {
+-        return m_pFocusConnector;
++        CWaylandConnector *pConnector = m_pFocusConnector;
++        return pConnector ? pConnector : m_pBaseConnector.load();
++    }
++    libdecor_frame *CWaylandBackend::GetBaseFrame() const
++    {
++        CWaylandConnector *pConnector = m_pBaseConnector;
++        return pConnector ? pConnector->GetPrimaryPlane()->GetFrame() : nullptr;
++    }
++    IBackendConnector *CWaylandBackend::GetCurrentMouseConnector()
++    {
++        CWaylandConnector *pConnector = m_pMouseConnector;
++        return pConnector ? pConnector : GetCurrentConnector();
++    }
++    void CWaylandBackend::SetInputConnector( std::atomic<CWaylandConnector *> &pSlot, wl_surface *pSurface )
++    {
++        CWaylandConnector *pConnector = static_cast<CWaylandPlane *>( wl_surface_get_user_data( pSurface ) )->GetConnector();
++        if ( pSlot.exchange( pConnector ) != pConnector )
++            MakeFocusDirty();
+     }
+     IBackendConnector *CWaylandBackend::GetConnector( GamescopeScreenType eScreenType )
+     {
+@@ -2353,7 +2470,8 @@ namespace gamescope
+     std::shared_ptr<IBackendConnector> CWaylandBackend::CreateVirtualConnector( uint64_t ulVirtualConnectorKey )
+     {
+         std::shared_ptr<CWaylandConnector> pConnector = std::make_shared<CWaylandConnector>( this, ulVirtualConnectorKey );
+-        m_pFocusConnector = pConnector.get();
++        if ( !pConnector->IsDetached() )
++            m_pBaseConnector = pConnector.get();
+ 
+         if ( !pConnector->Init() )
+         {
+@@ -2665,12 +2783,14 @@ namespace gamescope
+ 
+         m_uPointerEnterSerial = uSerial;
+         m_bMouseEntered = true;
++        SetInputConnector( m_pMouseConnector, pSurface );
+ 
+         UpdateCursor();
+     }
+     void CWaylandBackend::Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
+     {
+-		if ( !IsGamescopeToplevel( pSurface ) )
++		// Null when the window was destroyed, which is still a leave.
++		if ( pSurface && !IsGamescopeToplevel( pSurface ) )
+ 			return;
+ 
+         m_bMouseEntered = false;
+@@ -2685,12 +2805,14 @@ namespace gamescope
+ 
+         m_uKeyboardEnterSerial = uSerial;
+         m_bKeyboardEntered = true;
++        SetInputConnector( m_pFocusConnector, pSurface );
+ 
+         UpdateCursor();
+     }
+     void CWaylandBackend::Wayland_Keyboard_Leave( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface )
+     {
+-		if ( !IsGamescopeToplevel( pSurface ) )
++		// Null when the window was destroyed, which is still a leave.
++		if ( pSurface && !IsGamescopeToplevel( pSurface ) )
+ 			return;
+ 
+         m_bKeyboardEntered = false;
+@@ -2931,6 +3053,13 @@ namespace gamescope
+         }
+     }
+ 
++    void CWaylandInputThread::OnSurfaceDestroyed( wl_surface *pSurface )
++    {
++        std::scoped_lock lock{ m_CursorSurfaceLock };
++        if ( m_pCurrentCursorSurface == pSurface )
++            m_pCurrentCursorSurface = nullptr;
++    }
++
+     void CWaylandInputThread::HandleKey( uint32_t uKey, bool bPressed )
+     {
+         if ( m_uKeyModifiers & m_uModMask[ GAMESCOPE_WAYLAND_MOD_META ] )
+@@ -3081,7 +3210,10 @@ namespace gamescope
+ 		if ( !IsGamescopeToplevel( pSurface ) )
+ 			return;
+ 
+-		m_pCurrentCursorSurface = pSurface;
++		{
++			std::scoped_lock lock{ m_CursorSurfaceLock };
++			m_pCurrentCursorSurface = pSurface;
++		}
+ 		m_bMouseEntered = true;
+ 		m_uPointerEnterSerial = uSerial;
+ 
+@@ -3089,10 +3221,14 @@ namespace gamescope
+ 	}
+ 	void CWaylandInputThread::Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
+ 	{
+-		if ( !IsGamescopeToplevel( pSurface ) )
++		// Null when the window was destroyed, which is still a leave.
++		if ( pSurface && !IsGamescopeToplevel( pSurface ) )
+ 			return;
+ 
+-		m_pCurrentCursorSurface = nullptr;
++		{
++			std::scoped_lock lock{ m_CursorSurfaceLock };
++			m_pCurrentCursorSurface = nullptr;
++		}
+ 		m_bMouseEntered = false;
+ 	}
+ 	void CWaylandInputThread::Wayland_Pointer_Motion( wl_pointer *pPointer, uint32_t uTime, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
+@@ -3101,10 +3237,8 @@ namespace gamescope
+ 		if ( !m_bMouseEntered )
+ 			return;
+ 
+-		CWaylandPlane *pPlane = (CWaylandPlane *)wl_surface_get_user_data( m_pCurrentCursorSurface );
+-
+-		if ( !pPlane )
+-			return;
++		m_fLastCursorX = fSurfaceX;
++		m_fLastCursorY = fSurfaceY;
+ 
+         if ( m_pRelativePointer.load() != nullptr )
+             return;
+@@ -3117,7 +3251,14 @@ namespace gamescope
+             return;
+         }
+ 
+-		auto oState = pPlane->GetCurrentState();
++		std::optional<WaylandPlaneState> oState;
++		{
++			// The window may be torn down by steamcompmgr under us.
++			std::scoped_lock lock{ m_CursorSurfaceLock };
++			CWaylandPlane *pPlane = m_pCurrentCursorSurface ? (CWaylandPlane *)wl_surface_get_user_data( m_pCurrentCursorSurface ) : nullptr;
++			if ( pPlane )
++				oState = pPlane->GetCurrentState();
++		}
+         if ( !oState )
+             return;
+ 
+@@ -3139,6 +3280,11 @@ namespace gamescope
+         if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
+             return;
+ 
++        // The motion that brought the pointer into this window may have been mapped with the previous
++        // window's scale, so place it again before it matters.
++        if ( !VirtualConnectorIsSingleOutput() )
++            Wayland_Pointer_Motion( pPointer, uTime, m_fLastCursorX, m_fLastCursorY );
++
+         wlserver_lock();
+         wlserver_mousebutton( uButton, uState == WL_POINTER_BUTTON_STATE_PRESSED, ++m_uFakeTimestamp );
+         wlserver_unlock();
+@@ -3264,7 +3410,8 @@ namespace gamescope
+     }
+     void CWaylandInputThread::Wayland_Keyboard_Leave( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface )
+     {
+-		if ( !IsGamescopeToplevel( pSurface ) )
++		// Null when the window was destroyed, which is still a leave.
++		if ( pSurface && !IsGamescopeToplevel( pSurface ) )
+ 			return;
+ 
+         m_bKeyboardEntered = false;
+diff --git a/src/backend.h b/src/backend.h
+index d264917..5d82293 100644
+--- a/src/backend.h
++++ b/src/backend.h
+@@ -41,6 +41,8 @@ namespace gamescope
+             SteamControlled,
+             PerAppId,
+             PerWindow,
++            // Dialogs owned by another window get an output of their own, the rest share the 0th one.
++            PerDialog,
+ 
+             Count,
+         };
+@@ -87,6 +89,7 @@ namespace gamescope
+             case VirtualConnectorStrategies::SteamControlled: return "SteamControlled";
+             case VirtualConnectorStrategies::PerAppId: return "PerAppId";
+             case VirtualConnectorStrategies::PerWindow: return "PerWindow";
++            case VirtualConnectorStrategies::PerDialog: return "PerDialog";
+             default:
+                 return "Unknown";
+         }
+@@ -212,6 +215,11 @@ namespace gamescope
+ 
+         virtual uint64_t GetVirtualConnectorKey() const = 0;
+ 
++        // Set for connectors that have an output size of their own (PerDialog) rather than g_nOutputWidth/Height.
++        virtual std::optional<glm::uvec2> GetDetachedOutputSize() const { return std::nullopt; }
++        // The window shown there changed size, so the output should follow.
++        virtual void SetDetachedContentSize( glm::uvec2 uvecSize ) { }
++
+         virtual INestedHints *GetNestedHints() = 0;
+ 
+         virtual void SetProperty( ConnectorProperty eProperty, std::any value ) = 0;
+diff --git a/src/main.cpp b/src/main.cpp
+index eef4264..ec9bc05 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -209,6 +209,7 @@ const char usage[] =
+ 	"  --force-windows-fullscreen     force windows inside of gamescope to be the size of the nested display (fullscreen)\n"
+ 	"  --cursor-scale-height          if specified, sets a base output height to linearly scale the cursor against.\n"
+ 	"  --virtual-connector-strategy   Specifies how we should make virtual connectors.\n"
++	"                                     PerDialog => dialogs get a host window of their own (Wayland backend)\n"
+ 	"  --hdr-enabled                  enable HDR output (needs Gamescope WSI layer enabled for support from clients)\n"
+ 	"                                 If this is not set, and there is a HDR client, it will be tonemapped SDR.\n"
+ 	"  --sdr-gamut-wideness           Set the 'wideness' of the gamut for SDR comment. 0 - 1.\n"
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index ea52ab5..b5a7d9d 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -1952,14 +1952,45 @@ window_is_fullscreen( steamcompmgr_win_t *w )
+ 	return w && ( window_is_steam( w ) || w->isFullscreen );
+ }
+ 
++static bool s_bPaintingDetached = false;
++
++// Paints against the size of a connector that has its own, for the lifetime of the scope.
++class CScopedDetachedOutput
++{
++public:
++	CScopedDetachedOutput( gamescope::IBackendConnector *pConnector )
++	{
++		std::optional<glm::uvec2> ouvecSize = pConnector ? pConnector->GetDetachedOutputSize() : std::nullopt;
++		if ( !ouvecSize )
++			return;
++
++		currentOutputWidth = ouvecSize->x;
++		currentOutputHeight = ouvecSize->y;
++		s_bPaintingDetached = true;
++	}
++	~CScopedDetachedOutput()
++	{
++		currentOutputWidth = m_uBackupWidth;
++		currentOutputHeight = m_uBackupHeight;
++		s_bPaintingDetached = false;
++	}
++private:
++	const uint32_t m_uBackupWidth = currentOutputWidth;
++	const uint32_t m_uBackupHeight = currentOutputHeight;
++};
++
+ void calc_scale_factor_scaler(GamescopeUpscaleScaler eScaler, float &out_scale_x, float &out_scale_y, float sourceWidth, float sourceHeight)
+ {
+-	float XOutputRatio = currentOutputWidth / (float)g_nNestedWidth;
+-	float YOutputRatio = currentOutputHeight / (float)g_nNestedHeight;
++	// A detached window has no nested resolution between it and its output.
++	const float flNestedWidth = s_bPaintingDetached ? sourceWidth : g_nNestedWidth;
++	const float flNestedHeight = s_bPaintingDetached ? sourceHeight : g_nNestedHeight;
++
++	float XOutputRatio = currentOutputWidth / flNestedWidth;
++	float YOutputRatio = currentOutputHeight / flNestedHeight;
+ 	float outputScaleRatio = std::min(XOutputRatio, YOutputRatio);
+ 
+-	float XRatio = (float)g_nNestedWidth / sourceWidth;
+-	float YRatio = (float)g_nNestedHeight / sourceHeight;
++	float XRatio = flNestedWidth / sourceWidth;
++	float YRatio = flNestedHeight / sourceHeight;
+ 
+ 	if (eScaler == GamescopeUpscaleScaler::STRETCH)
+ 	{
+@@ -3090,6 +3121,8 @@ paint_all( global_focus_t *pFocus, bool async )
+ 	if ( !pConnector )
+ 		pConnector = GetBackend()->GetCurrentConnector();
+ 
++	CScopedDetachedOutput detachedOutput( pConnector );
++
+ 	gamescope_xwayland_server_t *root_server = wlserver_get_xwayland_server(0);
+ 	xwayland_ctx_t *root_ctx = root_server->ctx.get();
+ 
+@@ -3279,7 +3312,9 @@ paint_all( global_focus_t *pFocus, bool async )
+ 			}
+ 
+ 			if ( decoration->opacity )
+-				paint_window( pFocus, decoration, w, &frameInfo, pFocus->cursor, PaintWindowFlag::NoFilter, 1.0f, decoration );
++				paint_window( pFocus, decoration, w, &frameInfo, pFocus->cursor,
++					PaintWindowFlag::NoFilter | ( s_bPaintingDetached ? PaintWindowFlag::ClampToOutput : 0 ), 1.0f,
++					s_bPaintingDetached ? nullptr : decoration );
+ 		}
+ 	}
+ 
+@@ -3486,6 +3521,10 @@ paint_all( global_focus_t *pFocus, bool async )
+ 		return;
+ 	}
+ 
++	// Screenshots are of the main output.
++	if ( s_bPaintingDetached )
++		return;
++
+ 	std::optional<gamescope::GamescopeScreenshotInfo> oScreenshotInfo =
+ 		gamescope::CScreenshotManager::Get().ProcessPendingScreenshot();
+ 
+@@ -4313,6 +4352,49 @@ carry_override_underlay( focus_t *pFocus, steamcompmgr_win_t *pPreviousOverride,
+ 	}
+ }
+ 
++// A managed dialog whose owner is on screen. Not splash screens or launchers, those own themselves.
++static bool win_is_detached_dialog( steamcompmgr_win_t *w )
++{
++	if ( w->type != steamcompmgr_win_type_t::XWAYLAND || !w->is_dialog || !w->xwayland().transientFor )
++		return false;
++
++	if ( w->xwayland().a.override_redirect || w->isFullscreen || win_is_useless( w ) )
++		return false;
++
++	steamcompmgr_win_t *owner = find_win( w->xwayland().ctx, w->xwayland().transientFor, false );
++	return owner && owner != w && owner->xwayland().a.map_state == IsViewable && !win_is_useless( owner );
++}
++
++// Menus of a detached dialog go wherever the dialog goes.
++gamescope::VirtualConnectorKey_t get_detached_dialog_key( steamcompmgr_win_t *w )
++{
++	if ( !GetBackend()->UsesVirtualConnectors() )
++		return 0;
++
++	// Bounded, clients can make transient cycles.
++	for ( int i = 0; i < 16 && w && w->type == steamcompmgr_win_type_t::XWAYLAND; i++ )
++	{
++		if ( win_is_detached_dialog( w ) )
++			return w->seq;
++
++		Window owner = w->xwayland().transientFor;
++		w = owner ? find_win( w->xwayland().ctx, owner, false ) : nullptr;
++	}
++
++	return 0;
++}
++
++std::optional<glm::uvec2> get_detached_dialog_size( uint64_t ulKey )
++{
++	for ( steamcompmgr_win_t *w : GetGlobalPossibleFocusWindows() )
++	{
++		if ( w->seq == ulKey )
++			return glm::uvec2{ (uint32_t)w->GetGeometry().nWidth, (uint32_t)w->GetGeometry().nHeight };
++	}
++
++	return std::nullopt;
++}
++
+ static bool win_treat_as_per_window( steamcompmgr_win_t *w, gamescope::VirtualConnectorStrategy eStrategy )
+ {
+ 	if ( !w )
+@@ -4343,6 +4425,20 @@ pick_primary_focus_and_override(
+ 	uint64_t ulVirtualFocusKey,
+ 	gamescope::VirtualConnectorStrategy eStrategy )
+ {
++	// Each output is a single application of its own, made of the windows that live there.
++	if ( eStrategy == gamescope::VirtualConnectorStrategies::PerDialog )
++	{
++		std::vector<steamcompmgr_win_t *> vecOutputWindows;
++		for ( steamcompmgr_win_t *w : vecPossibleFocusWindows )
++		{
++			if ( w->GetVirtualConnectorKey( eStrategy ) == ulVirtualFocusKey )
++				vecOutputWindows.push_back( w );
++		}
++
++		return pick_primary_focus_and_override( out, focusControlWindow, vecOutputWindows, globalFocus, ctxFocusControlAppIDs,
++			ulVirtualFocusKey, gamescope::VirtualConnectorStrategies::SingleApplication );
++	}
++
+ 	bool localGameFocused = false;
+ 	steamcompmgr_win_t *focus = NULL, *override_focus = NULL;
+ 
+@@ -4887,29 +4983,48 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
+ 	else if ( pFirstMapped != inputFocus )
+ 		inputFocus->Raise();
+ 
+-	wlserver_lock();
+-	bool bDragging = wlserver.drag_anchor.surface && wlserver.drag_anchor.surface == w->main_surface();
+-	wlserver_unlock();
+-
+ 	// X confines the pointer to the screen, so clamp the focus window into it
+ 	// once, per axis, unless a client may still be dragging it. An axis the
+ 	// window does not fit on stays put, clients center those to keep the
+ 	// middle reachable. Override redirect windows sit where the client wants
+ 	// them, and the cached geometry can trail a granted move, so read live.
+-	XWindowAttributes placeAttr;
+-	if ( !w->placed && !bDragging && !win_is_override_redirect( w ) &&
+-	     XGetWindowAttributes( ctx->dpy, w->xwayland().id, &placeAttr ) )
++	auto place_window = [ctx]( steamcompmgr_win_t *w, int nMonitorX = 0 )
+ 	{
+-		const focus_placement_t place = focus_placement( placeAttr.x, placeAttr.y, placeAttr.width, placeAttr.height, ctx->root_width, ctx->root_height );
++		wlserver_lock();
++		bool bDragging = wlserver.drag_anchor.surface && wlserver.drag_anchor.surface == w->main_surface();
++		wlserver_unlock();
++
++		XWindowAttributes placeAttr;
++		if ( w->placed || bDragging || win_is_override_redirect( w ) ||
++		     !XGetWindowAttributes( ctx->dpy, w->xwayland().id, &placeAttr ) )
++			return;
++
++		const focus_placement_t place = focus_placement( placeAttr.x - nMonitorX, placeAttr.y, placeAttr.width, placeAttr.height, ctx->root_width, ctx->root_height );
+ 
+ 		xwm_log.debugf( "placement: win 0x%x at %d,%d %dx%d on %dx%d -> %d,%d",
+ 				w->id(), placeAttr.x, placeAttr.y, placeAttr.width, placeAttr.height,
+ 				ctx->root_width, ctx->root_height, place.x, place.y );
+ 
+-		if ( place.x != placeAttr.x || place.y != placeAttr.y )
+-			XMoveWindow(ctx->dpy, w->xwayland().id, place.x, place.y);
++		if ( nMonitorX + place.x != placeAttr.x || place.y != placeAttr.y )
++			XMoveWindow(ctx->dpy, w->xwayland().id, nMonitorX + place.x, place.y);
+ 
+ 		w->placed = true;
++	};
++
++	place_window( w );
++
++	// These take the pointer without being the focus window, and have a monitor of their own.
++	// Always keep them on it, if they cover the game in X they get its clicks.
++	if ( gamescope::cv_backend_virtual_connector_strategy == gamescope::VirtualConnectorStrategies::PerDialog )
++	{
++		for ( steamcompmgr_win_t *dialog = ctx->list; dialog; dialog = dialog->xwayland().next )
++		{
++			if ( dialog->xwayland().a.map_state == IsViewable && win_is_detached_dialog( dialog ) )
++			{
++				dialog->placed = false;
++				place_window( dialog, ctx->root_width );
++			}
++		}
+ 	}
+ 
+ 	if ( win_has_game_id( w ) )
+@@ -5226,6 +5341,10 @@ determine_and_apply_focus( global_focus_t *pFocus )
+ 
+ 	pick_decoration_windows( pFocus );
+ 
++	// Input method windows only belong to the output that is being typed into.
++	if ( pFocus != GetCurrentFocus() )
++		std::erase_if( pFocus->decorationWindows, win_is_foreign_override_allowed );
++
+ 	bool bUseOverlay = gamescope::VirtualConnectorIsSingleOutput() || gamescope::VirtualConnectorKeyIsSteam( pFocus->ulVirtualFocusKey );
+ 	if ( !bUseOverlay )
+ 	{
+@@ -6156,7 +6275,7 @@ configure_win(xwayland_ctx_t *ctx, XConfigureEvent *ce)
+ 	{
+ 		if (ce->window == ctx->root)
+ 		{
+-			ctx->root_width = ce->width;
++			ctx->root_width = ctx->xwayland_server->main_monitor_width( ce->width );
+ 			ctx->root_height = ce->height;
+ 			MakeFocusDirty();
+ 
+@@ -6474,7 +6593,7 @@ handle_wl_surface_id(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t surfac
+ 	{
+ 		// If we already focused on our side and are handling this late,
+ 		// let wayland know now.
+-		if ( w == pCurrentFocus->inputFocusWindow )
++		if ( w == GetCurrentMouseFocus()->inputFocusWindow )
+ 			wlserver_mousefocus( main_surface, INT32_MAX, INT32_MAX );
+ 
+ 		steamcompmgr_win_t *keyboardFocusWindow = pCurrentFocus->inputFocusWindow;
+@@ -8697,7 +8816,11 @@ void xwayland_ctx_t::Dispatch()
+ 				steamcompmgr_win_t * w = find_win(ctx, ev.xmap.window);
+ 
+ 				if (w && w->xwayland().id == ev.xmap.window)
++				{
++					// Can have changed since the window was created, there is no event for just that.
++					w->xwayland().a.override_redirect = ev.xmap.override_redirect;
+ 					map_win(ctx, ev.xmap.window, ev.xmap.serial);
++				}
+ 				break;
+ 			}
+ 			case UnmapNotify:
+@@ -9118,7 +9241,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
+ 	ctx->atoms.wm_protocols = XInternAtom(ctx->dpy, "WM_PROTOCOLS", false);
+ 	ctx->atoms.wm_delete_window = XInternAtom(ctx->dpy, "WM_DELETE_WINDOW", false);
+ 
+-	ctx->root_width = DisplayWidth(ctx->dpy, ctx->scr);
++	ctx->root_width = ctx->xwayland_server->main_monitor_width( DisplayWidth(ctx->dpy, ctx->scr) );
+ 	ctx->root_height = DisplayHeight(ctx->dpy, ctx->scr);
+ 
+ 	ctx->allDamage = None;
+@@ -10572,10 +10695,20 @@ steamcompmgr_main(int argc, char **argv)
+ 		if ( cv_adaptive_sync_ignore_overlay )
+ 			nIgnoredOverlayRepaints = 0;
+ 
++		// A false vblank value means bShouldPaint will resolve to false below, effectively ignoring this flag and losing any request
++		// to force a repaint. Don't clear g_bForceRepaint unless vblank is true.
++		const bool bForceRepaint = vblank && g_bForceRepaint.exchange(false);
++
+ 		for ( auto &iter : g_VirtualConnectorFocuses )
+ 		{
+ 			global_focus_t *pPaintFocus = &iter.second;
+ 
++			if ( pPaintFocus->pVirtualConnector && pPaintFocus->focusWindow )
++			{
++				const Rect geometry = pPaintFocus->focusWindow->GetGeometry();
++				pPaintFocus->pVirtualConnector->SetDetachedContentSize( glm::uvec2{ (uint32_t)geometry.nWidth, (uint32_t)geometry.nHeight } );
++			}
++
+ 			const UpscaleSettings_t upscaleSettings = GetUpscaleSettings(
+ 				window_is_steam( pPaintFocus->focusWindow ),
+ 				g_wantedUpscaleFilter,
+@@ -10618,9 +10751,6 @@ steamcompmgr_main(int argc, char **argv)
+ 
+ 			// If we are running behind, allow tearing.
+ 
+-			// A false vblank value means bShouldPaint will resolve to false below, effectively ignoring this flag and losing any request
+-			// to force a repaint. Don't clear g_bForceRepaint unless vblank is true.
+-			const bool bForceRepaint = vblank && g_bForceRepaint.exchange(false);
+ 			const bool bForceSyncFlip = bForceRepaint || is_fading_out( pPaintFocus );
+ 
+ 			// If we are compositing, always force sync flips because we currently wait
+diff --git a/src/steamcompmgr.hpp b/src/steamcompmgr.hpp
+index c428784..b032e0c 100644
+--- a/src/steamcompmgr.hpp
++++ b/src/steamcompmgr.hpp
+@@ -141,6 +141,8 @@ extern uint64_t g_lastWinSeq;
+ 
+ void nudge_steamcompmgr( void );
+ void MakeFocusDirty();
++void close_virtual_connector_key( uint64_t ulKey );
++std::optional<glm::uvec2> get_detached_dialog_size( uint64_t ulKey );
+ void force_repaint( void );
+ 
+ // Per-connector stat snapshot for typed mangoapp streams.
+diff --git a/src/steamcompmgr_shared.hpp b/src/steamcompmgr_shared.hpp
+index 66022d7..d94a74e 100644
+--- a/src/steamcompmgr_shared.hpp
++++ b/src/steamcompmgr_shared.hpp
+@@ -100,6 +100,9 @@ struct Rect
+ 
+ extern focus_t g_steamcompmgr_xdg_focus;
+ 
++struct steamcompmgr_win_t;
++gamescope::VirtualConnectorKey_t get_detached_dialog_key( steamcompmgr_win_t *w );
++
+ struct steamcompmgr_win_t {
+ 	unsigned int	opacity = 0xffffffff;
+ 
+@@ -275,6 +278,8 @@ struct steamcompmgr_win_t {
+ 			}
+ 		case gamescope::VirtualConnectorStrategies::PerWindow:
+ 			return static_cast<gamescope::VirtualConnectorKey_t>( this->seq );
++		case gamescope::VirtualConnectorStrategies::PerDialog:
++			return get_detached_dialog_key( this );
+ 		}
+ 	}
+ };
+diff --git a/src/wlserver.cpp b/src/wlserver.cpp
+index 9655dfd..4f9979f 100644
+--- a/src/wlserver.cpp
++++ b/src/wlserver.cpp
+@@ -33,6 +33,8 @@
+ #include <wlr/interfaces/wlr_keyboard.h>
+ #include <wlr/render/wlr_renderer.h>
+ #include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/types/wlr_xdg_output_v1.h>
+ #include <wlr/types/wlr_keyboard.h>
+ #include <wlr/types/wlr_keyboard_group.h>
+ #include <wlr/types/wlr_pointer.h>
+@@ -1766,7 +1768,7 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
+ 	for (size_t i = 0; i < wlserver.wlr.xwayland_servers.size(); i++) {
+ 		gamescope_xwayland_server_t *server = wlserver.wlr.xwayland_servers[i].get();
+ 		if (server && server->get_client() == client)
+-			return server->get_output() == output;
++			return server->get_output() == output || server->get_dialog_output() == output;
+ 	}
+ 
+ 	if (wlserver.wlr.xwayland_servers.empty())
+@@ -1919,6 +1921,36 @@ gamescope_xwayland_server_t::gamescope_xwayland_server_t(wl_display *display, in
+ 	update_output_info();
+ 
+ 	wlr_output_create_global(output, wlserver.display);
++
++	// Detached dialogs live on a monitor of their own, right of the main one, so that they
++	// don't cover the game in X either.
++	if ( gamescope::cv_backend_virtual_connector_strategy == gamescope::VirtualConnectorStrategies::PerDialog )
++	{
++		dialog_output = wlr_headless_add_output(wlserver.wlr.headless_backend, width, height);
++		wlr_output_set_name(dialog_output, "gamescope-dialogs");
++
++		struct wlr_output_state state;
++		wlr_output_state_init(&state);
++		wlr_output_state_set_enabled(&state, true);
++		wlr_output_state_set_custom_mode(&state, width, height, refresh);
++		if (!wlr_output_commit_state(dialog_output, &state))
++		{
++			wl_log.errorf("Failed to commit headless output");
++			abort();
++		}
++		wlr_output_state_finish(&state);
++
++		output_layout = wlr_output_layout_create(wlserver.display);
++		wlr_output_layout_add(output_layout, output, 0, 0);
++		wlr_output_layout_add_auto(output_layout, dialog_output); // Right of it, also after a mode change.
++		wlr_xdg_output_manager_v1_create(wlserver.display, output_layout);
++	}
++}
++
++// The X screen is as wide as all monitors together.
++int gamescope_xwayland_server_t::main_monitor_width( int nRootWidth ) const
++{
++	return dialog_output ? output->width : nRootWidth;
+ }
+ 
+ gamescope_xwayland_server_t::~gamescope_xwayland_server_t()
+@@ -1936,6 +1968,8 @@ gamescope_xwayland_server_t::~gamescope_xwayland_server_t()
+ 	wlr_xwayland_server_destroy(xwayland_server);
+ 	xwayland_server = nullptr;
+ 
++	if (dialog_output)
++		wlr_output_destroy(dialog_output);
+ 	wlr_output_destroy(output);
+ 	delete output_state;	
+ }
+diff --git a/src/wlserver.hpp b/src/wlserver.hpp
+index 79a0723..cde0a85 100644
+--- a/src/wlserver.hpp
++++ b/src/wlserver.hpp
+@@ -86,6 +86,8 @@ public:
+ 
+ 	struct wl_client *get_client();
+ 	struct wlr_output *get_output();
++	struct wlr_output *get_dialog_output() { return dialog_output; }
++	int main_monitor_width( int nRootWidth ) const;
+ 	struct wlr_output_state *get_output_state();
+ 
+ 	void update_output_info();
+@@ -98,6 +100,8 @@ private:
+ 
+ 	struct wlr_output *output = nullptr;
+ 	struct wlr_output_state *output_state = nullptr;
++	struct wlr_output *dialog_output = nullptr;
++	struct wlr_output_layout *output_layout = nullptr;
+ 
+ 	std::unordered_map<uint32_t, wlserver_content_override *> content_overrides;
+ 

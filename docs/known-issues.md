@@ -211,6 +211,36 @@ KDE 的輸出縮放全是 1,不是 KWin 放大。
   (`-W/-H`,或 `-w/-h`),預設 `-W 1920 -H 1080`;視窗被 KWin 或手動改了大小就又縮放。
 - ⚠ **不要用 `-S integer`**:拍賣場等固定低解析度畫面不再被放大,貼在左上角留大片黑邊。
 
+## 聊天室獨立視窗:`MAPLE_DETACH_CHAT=1`(2026-12-25,MC-34,選用)
+遊戲的「畫面外顯示聊天室」本來就是另一個視窗(410×806、有自己的 swapchain、owner 是遊戲),是 gamescope 把它畫回遊戲畫面裡。
+`patches/gamescope-0004` 讓它在桌面上自成一個視窗,可以拖到遊戲外面或別的螢幕。
+
+- 需要:Wayland 桌面、`build/build-gamescope.sh` 建的 gamescope;`env.sh` 加 `export MAPLE_DETACH_CHAT=1`,下次開遊戲生效。
+  缺任何一樣就照舊畫在遊戲裡,只在 log 留一行提示。發行版的 gamescope 不行。
+- runner 要含 `patches/0014`;沒有的話 `gs-run.sh` 會提示,聊天室照舊畫在遊戲裡。
+- 要移動拖**桌面給的標題列**;遊戲自己畫的「MAPLESTORY CHAT」標題列只移動它在遊戲桌面裡的位置,桌面上看不出來。
+- 開起來是 1:1(字最清楚)。聊天室固定 410×806、遊戲沒宣告可以調整,所以拉大縮小是縮放畫面,不會多顯示內容。
+- 遊戲其他有 owner 的對話框也會自成視窗。
+- 聊天室一直蓋在遊戲上面(桌面上是遊戲的子視窗);遊戲最小化,它也跟著收起來。
+- 開在哪裡由桌面決定,Wayland 程式不能自己指定,KDE 預設放在遊戲正中間。要固定位置就加一條視窗規則,
+  它的視窗類別是 `gamescope-dialog`(遊戲是 `gamescope`)。寫進 `~/.config/kwinrulesrc`(已有規則的話 `count`、`rules` 要接著加),
+  再跑 `qdbus6 org.kde.KWin /KWin reconfigure`:
+  ```ini
+  [General]
+  count=1
+  rules=maple-chat
+
+  [maple-chat]
+  Description=MapleStory chat
+  wmclass=gamescope-dialog
+  wmclassmatch=1
+  position=1500,40
+  positionrule=4
+  ```
+  `positionrule=4` 是「記住」:拖動後,這次登入都開在新位置。KWin 6.6 不會把新位置存回檔案,重新登入會回到 `position`。
+- 遊戲會看到**兩個螢幕**:主螢幕不變,右邊多一個同樣大小的放聊天室。只有一個螢幕時,聊天室在遊戲的座標裡仍蓋住右上角,
+  滑鼠移到那裡 wine 會判給聊天室(`WindowFromPoint` 看座標,不看桌面上實際在哪)。
+
 ## 拍賣場被拉伸成 16:9 → `EmulateModeset`;1920 只能用視窗模式 + gamescope-0002/0003(2026-10-03)
 症狀:進拍賣場(固定 1024×768)畫面被橫向拉滿,而不是左右補黑邊;內部解析度壓在 1366×768,遊戲選不到 1920×1080。
 
