@@ -1,0 +1,136 @@
+From: kevin <contact@qazsskevin.org>
+Subject: [PATCH] WaylandBackend: wait for a configure after hiding a toplevel
+
+With no focus window gamescope hides its toplevel by attaching a NULL buffer.
+xdg-shell then wants a new configure before the next buffer.  When a window
+came back within a frame or so, gamescope attached right away and the host
+killed the connection:
+
+  protocol error 3 on xdg_surface@56   ("attached a buffer before configure event")
+
+Backport of three upstream commits (all in 3.17.0):
+  c50ddfa  don't attach a buffer before the toplevel is reconfigured
+  6867f50  only await a configure after a real unmap
+  e0602cc  restore app_id and title after a NULL-buffer unmap
+
+Two differences from upstream:
+ - While waiting, the layer is dropped before OnCompositorAcquire().  Upstream
+   acquires it and then skips the attach, so the host never releases it and the
+   client loses a swapchain image each time.  Counted over 300 windows: 281
+   frames leaked with the upstream version, 0 with this one.
+ - Dialogs (gamescope-0004) get back their own app_id and their parent.
+
+Tested in a virtual KWin with a client that destroys and recreates its only
+window 400 times: died within the first 50 before, runs to the end after.
+
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -221,6 +221,7 @@
+ 
+         void CommitLibDecor( libdecor_configuration *pConfiguration );
+         void Commit();
++        void SetToplevelIdentity();
+         void RequestDecorCommit() { m_bNeedsDecorCommit = true; }
+ 
+         wl_surface *GetSurface() const { return m_pSurface; }
+@@ -301,6 +302,9 @@
+         std::vector<wl_output *> m_pOutputs;
+         std::unordered_set<struct wp_presentation_feedback *> m_pPendingFeedbacks;
+         bool m_bNeedsDecorCommit = false;
++        bool m_bUnmappedAwaitingConfigure = false;
++        bool m_bToplevelStateReset = false;
++        bool m_bHasAttachedBuffer = false;
+         uint32_t m_uFractionalScale = 120;
+         bool m_bHasRecievedScale = false;
+ 
+@@ -1500,13 +1504,9 @@
+ 			wl_proxy_set_tag( (wl_proxy *)m_pSurface, &GAMESCOPE_toplevel_tag );
+             m_pFrame = libdecor_decorate( m_pBackend->GetLibDecor(), m_pSurface, &s_LibDecorFrameInterface, this );
+             libdecor_frame_set_title( m_pFrame, "Gamescope" );
+-            // Dialogs have their own, so that the host's window rules can tell them from the game.
+             libdecor_frame_set_app_id( m_pFrame, m_pConnector->IsDetached() ? "gamescope-dialog" : "gamescope" );
+             libdecor_frame_map( m_pFrame );
+-
+-            // Keeps them above the game. Needs the toplevel that mapping makes.
+-            if ( m_pConnector->IsDetached() )
+-                libdecor_frame_set_parent( m_pFrame, m_pBackend->GetBaseFrame() );
++            SetToplevelIdentity();
+         }
+         else
+         {
+@@ -1686,6 +1686,11 @@
+             }
+             // The x/y here does nothing? Why? What is it for...
+             // Use the subsurface set_position thing instead.
++            if ( m_pFrame && m_bUnmappedAwaitingConfigure )
++                return;
++
++            m_bHasAttachedBuffer = true;
++
+             wl_surface_attach( m_pSurface, oState->pBuffer, 0, 0 );
+             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
+             wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
+@@ -1693,6 +1698,15 @@
+         }
+         else
+         {
++            // Attaching NULL only unmaps (and so requires a new configure) if a buffer was mapped.
++            if ( m_pFrame && m_bHasAttachedBuffer )
++            {
++                m_bUnmappedAwaitingConfigure = true;
++                m_bToplevelStateReset = true;
++            }
++
++            m_bHasAttachedBuffer = false;
++
+             wl_surface_attach( m_pSurface, nullptr, 0, 0 );
+             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
+         }
+@@ -1717,6 +1731,25 @@
+         }
+ 
+         wl_surface_commit( m_pSurface );
++
++        // Unmapping resets the toplevel, so restore it before the next initial commit.
++        if ( m_bToplevelStateReset )
++        {
++            SetToplevelIdentity();
++            // libdecor skips a title it already sent.
++            xdg_toplevel_set_title( GetXdgToplevel(), libdecor_frame_get_title( m_pFrame ) );
++            m_bToplevelStateReset = false;
++        }
++    }
++
++    void CWaylandPlane::SetToplevelIdentity()
++    {
++        // Dialogs have their own, so that the host's window rules can tell them from the game.
++        libdecor_frame_set_app_id( m_pFrame, m_pConnector->IsDetached() ? "gamescope-dialog" : "gamescope" );
++
++        // Keeps them above the game. Needs the toplevel that mapping makes.
++        if ( m_pConnector->IsDetached() )
++            libdecor_frame_set_parent( m_pFrame, m_pBackend->GetBaseFrame() );
+     }
+ 
+     xdg_toplevel *CWaylandPlane::GetXdgToplevel() const
+@@ -1752,7 +1785,11 @@
+                     .uFractionalScale = GetScale(),
+                 }, m_pConnector->OutputWidth(), m_pConnector->OutputHeight() );
+ 
+-            // Clipped away: the host never gets this buffer, so it would never release it either.
++            // Not attached until the toplevel is configured again.
++            if ( m_pFrame && m_bUnmappedAwaitingConfigure )
++                oState = std::nullopt;
++
++            // Clipped away or waiting: the host never gets this buffer, so it would never release it either.
+             if ( oState )
+                 pWaylandFb->OnCompositorAcquire();
+ 
+@@ -1818,6 +1855,8 @@
+ 	    if ( !libdecor_configuration_get_window_state( pConfiguration, &m_eWindowState ) )
+ 		    m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
+ 
++        m_bUnmappedAwaitingConfigure = false;
++
+         int32_t uScale = GetScale();
+ 
+         int nWidth, nHeight;

@@ -25,7 +25,7 @@ echo 'kernel.split_lock_mitigate = 0' | sudo tee /etc/sysctl.d/99-split-lock.con
 # 3. (kernel 6.14 起)開機自動載入 ntsync —— 遊戲的同步呼叫不必全擠在單執行緒的 wineserver;沒有也能玩
 echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf && sudo modprobe ntsync
 ```
-Ubuntu 24.04 的官方倉庫沒有 gamescope,只能走這條,並用 `build/build-gamescope.sh` 自己編([building.md](building.md#gamescope選用要看得到中文輸入法候選窗))。
+Ubuntu 24.04 的官方倉庫沒有 gamescope,只能走這條,runner 附的 gamescope 也不支援 24.04(系統函式庫太舊),要自己編([building.md](building.md#gamescope))。
 
 更新:`maple` 開遊戲前一天查一次有沒有新 Release,有的話問要不要先更新(預設不更新);也可以自己跑 `maple stop && maple update`
 (腳本 git 快轉、runner 換成同版、每一組 prefix 重跑 setup)。

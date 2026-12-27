@@ -1,0 +1,27 @@
+From: kevin <contact@qazsskevin.org>
+Subject: [PATCH] wlroots: do not require wl_resource_post_error_vargs()
+
+Reverts wlroots bb1f8673 ("compositor: use wl_resource_post_error_vargs()").
+That function is new in libwayland 1.24; Debian 13 has 1.23.1.  It is the only
+symbol a gamescope built on Ubuntu 26.04 is missing there, and the code below
+is what wlroots itself used before that commit: same 128-byte buffer, same
+message on the wire.
+
+Needed because one gamescope binary is shipped to every supported
+distribution.  Drop this patch when Debian 13 is no longer supported.
+
+--- a/subprojects/wlroots/types/wlr_compositor.c
++++ b/subprojects/wlroots/types/wlr_compositor.c
+@@ -881,7 +881,11 @@
+ 	va_list args;
+ 	va_start(args, msg);
+ 
+-	wl_resource_post_error_vargs(resource, code, msg, args);
++	// XXX: libwayland could expose wl_resource_post_error_vargs() instead
++	char buffer[128]; // Matches the size of the buffer used in libwayland
++	vsnprintf(buffer, sizeof(buffer), msg, args);
++
++	wl_resource_post_error(resource, code, "%s", buffer);
+ 	surface->pending_rejected = true;
+ 
+ 	va_end(args);

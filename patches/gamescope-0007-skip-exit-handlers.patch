@@ -1,0 +1,40 @@
+From: kevin <contact@qazsskevin.org>
+Subject: [PATCH] main: skip exit handlers once everything is shut down
+
+After the primary child dies, gamescope shuts down, reaps its children
+and returns from main().  exit() then runs the library destructors,
+and on NVIDIA the GLX library's one sometimes aborts in free():
+
+  free(): chunks in smallbin corrupted
+  #7  libnvidia-glcore.so
+  #14 libGLX_nvidia.so
+  #15 __run_exit_handlers
+  #16 exit
+
+The game is already gone by then, so nothing is lost, but systemd-coredump
+keeps a core and the desktop reports a crash.  Seen 5 times in 65 exits,
+all after sessions longer than four hours.
+
+gamescope registers no exit handlers of its own and the clean-up that
+matters (steamcompmgr_exit, wlserver_shutdown, the backend) has already
+run, so flush stdio and _exit(0) like the X11 I/O-error shutdown path in
+steamcompmgr.cpp already does.
+
+---
+diff --git a/src/main.cpp b/src/main.cpp
+index eef4264..da2ed60 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1118,6 +1118,12 @@ int main(int argc, char **argv)
+ 
+ 	gamescope::Process::KillAllChildren( getpid(), SIGTERM );
+ 	gamescope::Process::WaitForAllChildren();
++
++	// Everything is shut down and every child has been reaped. Skip the exit
++	// handlers: the NVIDIA GLX library's destructor sometimes aborts in free()
++	// here after long sessions, which turns a clean exit into a core dump.
++	fflush( nullptr );
++	_exit( 0 );
+ }
+ 
+ static void steamCompMgrThreadRun(int argc, char **argv)

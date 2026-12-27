@@ -215,9 +215,8 @@ KDE 的輸出縮放全是 1,不是 KWin 放大。
 遊戲的「畫面外顯示聊天室」本來就是另一個視窗(410×806、有自己的 swapchain、owner 是遊戲),是 gamescope 把它畫回遊戲畫面裡。
 `patches/gamescope-0004` 讓它在桌面上自成一個視窗,可以拖到遊戲外面或別的螢幕。
 
-- 需要:Wayland 桌面、`build/build-gamescope.sh` 建的 gamescope;`env.sh` 加 `export MAPLE_DETACH_CHAT=1`,下次開遊戲生效。
-  缺任何一樣就照舊畫在遊戲裡,只在 log 留一行提示。發行版的 gamescope 不行。
-- runner 要含 `patches/0014`;沒有的話 `gs-run.sh` 會提示,聊天室照舊畫在遊戲裡。
+- 需要:Wayland 桌面;`env.sh` 加 `export MAPLE_DETACH_CHAT=1`,下次開遊戲生效。gamescope 與 wine 的 patch 都在 v1.0.5 以後的 runner 裡
+  (`maple update`);自己編 gamescope 或 wine 的要重編。缺任何一樣就照舊畫在遊戲裡,只留一行提示。
 - 要移動拖**桌面給的標題列**;遊戲自己畫的「MAPLESTORY CHAT」標題列只移動它在遊戲桌面裡的位置,桌面上看不出來。
 - 開起來是 1:1(字最清楚)。聊天室固定 410×806、遊戲沒宣告可以調整,所以拉大縮小是縮放畫面,不會多顯示內容。
 - 遊戲其他有 owner 的對話框也會自成視窗。
@@ -482,6 +481,15 @@ export DXVK_CONFIG="dxvk.maxMemoryBudget = 0"
 ```
 改成別的數字(MB)就是換上限。要看實際用量就加上 HUD:`"dxvk.maxMemoryBudget = 1024; dxvk.hud = memory"`,畫面左上角會顯示。
 自己指定了 `DXVK_CONFIG_FILE` 的人用的是自己那份,不吃 repo 的 dxvk.conf,要的話自己加 `dxvk.maxMemoryBudget = 1024`。
+
+## 關掉遊戲後桌面跳「gamescope 崩潰」→ patches/gamescope-0007(2026-12-27,MC-25)
+
+NVIDIA 顯卡,關遊戲後偶爾留一個 gamescope 的 core dump(`coredumpctl list`),KDE 跳崩潰通知。log 前面已經有
+`Primary child shut down!`:遊戲早就關乾淨了,是 gamescope 的 `main()` 回傳之後,`exit()` 跑 NVIDIA library 的 destructor 時才死。
+不影響遊戲,也不會掉東西。發行版的 gamescope 也一樣。
+
+0007 收完子行程直接 `_exit(0)`,不跑 exit handler。容器裡只開幾秒就關的測試:沒有 0007 幾乎每次都崩潰、40 次有 4 次卡住不退出,
+有 0007 是 60 次都正常結束。runner 附的 gamescope(v1.0.5 起)已含;用發行版的就只能忽略這個通知。
 
 ## 取得帳號 sid 與 OTP
 遊戲登入表單的「帳號」要填 beanfun 的遊戲帳號 **sid**(`T9…` 那串),不是帳號名稱。

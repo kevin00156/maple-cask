@@ -10,7 +10,8 @@
 #                        兩者若綁在一起,選了 1366 下次就只開 1366、選單選不回 1920。遊戲裡換解析度,重開才回到 1:1。
 #     遊戲是「全螢幕」  → 固定 1366x768 = 登入畫面的解析度。換別的,登入畫面要切非原生模式 → 卡死斷線(實測 1/12)。
 #   要自己指定:GS_ARGS="-W 1366 -H 768 -f" tools/gs-run.sh
-#   要用自建的 gamescope(中文輸入法候選窗,patches/gamescope-0001),把它的 bin/ 放進 PATH 最前面即可(env.sh 裡設)。
+#   gamescope 用 runner 附的那份(有 patches/gamescope-*:中文候選窗、聊天室獨立視窗……)。要用別的:
+#     自建的 → 把它的 bin/ 放進 PATH 最前面(env.sh 裡設);發行版的 → MAPLE_GAMESCOPE=system
 set -euo pipefail
 HERE=$(dirname "$(readlink -f "$0")")
 # shellcheck source=tools/maple-lib.sh
@@ -21,6 +22,15 @@ if [ -z "${WINE_ROOT:-}" ]; then
 fi
 : "${WINE_ROOT:?請設定 WINE_ROOT(見 env.example)}" "${WINEPREFIX:?請設定 WINEPREFIX}"
 command -v gamescope >/dev/null || { echo "缺 gamescope,各發行版的套件名見 README「需求」" >&2; exit 1; }
+# runner 附的 gamescope 只取代發行版的,PATH 上是使用者自己編的就不動。--help 能跑 = 這台的函式庫都對得上
+# (LD_BIND_NOW:缺函式當場失敗,不要玩到一半才死);對不上、或 runner 沒附(v1.0.4 以前、自己 build 的)就用發行版的
+GS_BIN=$WINE_ROOT/gamescope/bin
+case $(command -v gamescope) in
+/usr/bin/* | /usr/games/*)
+    if [ "${MAPLE_GAMESCOPE:-}" != system ] && LD_BIND_NOW=1 "$GS_BIN/gamescope" --help >/dev/null 2>&1; then
+        export PATH=$GS_BIN:$PATH      # 放 PATH 而不是寫死路徑:gamescope 靠 PATH 找 gamescopereaper
+    fi ;;
+esac
 # 只看「這個 prefix」的 wineserver:多開時別的實例(別的 prefix)在跑不相干
 if prefix_has "$WINEPREFIX" -x wineserver; then
     echo "這個 prefix 的 wineserver 還活著;先關遊戲,再 WINEPREFIX=$WINEPREFIX \"$WINE_ROOT/bin/wineserver\" -k,不然 explorer 的 desktop 留在桌面的 display" >&2; exit 2
@@ -41,7 +51,7 @@ if [ "${MAPLE_DETACH_CHAT:-0}" = 1 ]; then
         GS_ARGS+=" --virtual-connector-strategy PerDialog"
         export WINE_X11_MANAGE_OWNED_POPUPS=1      # 沒有它聊天室會停在看不見的第二個螢幕
     else
-        echo "提示:MAPLE_DETACH_CHAT=1 需要 Wayland 桌面和 build/build-gamescope.sh 建的 gamescope(含 gamescope-0004)、build/build-wine.sh 建的 runner(含 0014),這次照舊" >&2
+        echo "提示:MAPLE_DETACH_CHAT=1 需要 Wayland 桌面和 v1.0.5 以後的 runner(maple update);有自己編 gamescope 或 wine 的話要重編。這次照舊畫在遊戲裡" >&2
     fi
 fi
 echo "gamescope $GS_ARGS"
