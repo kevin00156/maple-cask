@@ -276,15 +276,18 @@ session 壞掉、把你送去重掃 QR —— 實測並發下有 81.8% 的讀取
 
 **兩個硬前提。** (1) 起遊戲前 wineserver 必須是死的 —— wine 的 explorer desktop 在哪個 DISPLAY 上誕生
 就留在那裡,留在桌面的 display 上的話遊戲視窗會跑錯地方;`gs-run.sh` 會檢查。
-(2) 自建的 gamescope 要把它的 `bin/` 放進 PATH,它靠 PATH 找 `gamescopereaper`,
+(2) 不是發行版的 gamescope 要把它的 `bin/` 放進 PATH(runner 附的由 `gs-run.sh` 放),它靠 PATH 找 `gamescopereaper`,
 找不到就 `Primary child shut down!` 秒退。
 
-**發行版的 gamescope 能用,但看不到中文輸入法的候選窗。** 候選窗需要
-`patches/gamescope-0001-paint-ime-candidate-windows.patch`(見 known-issues「遊戲內打不出中文」#4)。
-要它就自己編:`build/build-gamescope.sh`(版本釘在 `build/GAMESCOPE_VERSION`,裝到
-`~/.local/share/maplestory-tw/gamescope`,然後在 `env.sh` 把它的 `bin/` 放進 PATH)。腳本會順手補上游漏掉的
-`#include <cfloat>`、關掉要 catch2 的單元測試、以 `-Dwlroots:werror=false` 繞過新版 libinput 的 enum 警告。
-Ubuntu 26.04 實測;24.04 的 wayland / libdrm / libxkbcommon / pixman 低於 wlroots 0.20 的門檻,要另外自建,不建議。
+**gamescope 用 runner 附的那份**(`runners/current/gamescope/`,v1.0.5 起,MC-21)。發行版的也能玩,但沒有 `patches/gamescope-*`:
+看不到中文輸入法的候選窗(見 known-issues「遊戲內打不出中文」#4)、視窗模式的拍賣場畫在左上角、聊天室不能獨立。
+`gs-run.sh` 挑的順序:PATH 上有使用者自己編的(不在 `/usr/bin`、`/usr/games`)就用它 → runner 附的 → 發行版的。
+runner 附的先以 `LD_BIND_NOW=1 gamescope --help` 試跑,這台的函式庫對不上就退回發行版的;`MAPLE_GAMESCOPE=system` 強制用發行版的。
+
+同一份二進位給所有支援的發行版用:`build/build-gamescope.sh` 在 Ubuntu 26.04 上編(版本釘在 `build/GAMESCOPE_VERSION`),
+soname 各家不同的 libdisplay-info、以及 wlroots / libliftoff 靜態連進去,其餘的函式庫發行版的 gamescope 套件本來就會裝(所以套件仍然
+Depends 它)。wlroots 在 build 時要求的 libdrm / libxkbcommon 版本比 Debian 13、Ubuntu 25.10 的新,但那只是標頭裡的常數;
+真的缺的只有 libwayland 1.24 的一個函式,`gamescope-0005` 處理。CI 在四個發行版的乾淨容器裡驗過才放進 runner。
 
 **中文輸入法在 gamescope 裡要多兩件事**(細節與證據見 known-issues):`run.sh` 會叫 fcitx5 把 XIM server
 掛到 gamescope 的巢狀 Xwayland 上(DBus `OpenX11Connection`);gamescope 本身只畫跟遊戲同 pid 的 override-redirect

@@ -1,13 +1,12 @@
 #!/bin/bash
-# 建有中文輸入法候選窗的 gamescope(選用;發行版的 gamescope 也能玩,只是看不到候選窗)。
+# 建 runner 附的 gamescope(中文輸入法候選窗、拍賣場置中、聊天室獨立視窗)。Release 的 runner 已經附了,一般不必自己編。
 #   上游 ValveSoftware/gamescope(版本釘在 build/GAMESCOPE_VERSION)+ patches/gamescope-*.patch
 #
 # 用法:  build/build-gamescope.sh                 # 裝到 ~/.local/share/maplestory-tw/gamescope
 #        GS_PREFIX=/path JOBS=8 build/build-gamescope.sh
 # 之後在 env.sh 加:export PATH=<GS_PREFIX>/bin:$PATH(gamescope 靠 PATH 找 gamescopereaper)
 #
-# 依賴(Ubuntu 26.04 實測):gamescope 上游 README 的那些,加上
-#   sudo apt install meson ninja-build glslang-tools libsdl2-dev libinput-dev libluajit-5.1-dev
+# 依賴(Ubuntu 26.04 實測)見 docs/building.md;CI 也在 26.04 上編,同一份二進位給所有支援的發行版用
 # 24.04 的 wayland / libdrm / libxkbcommon / pixman 低於 wlroots 0.20 的門檻,要另外自建,不建議。
 set -euo pipefail
 
@@ -37,10 +36,20 @@ done
 echo "== 3. meson + ninja =="
 # werror=false:新版 libinput 多了一個 enum,wlroots 的 -Werror=switch 會炸
 # enable_tests=false:測試要 catch2,用不到
+# force-fallback-for:這幾個各發行版的 soname 不同(libdisplay-info.so.2 / .so.3 / 沒裝),一律靜態連進去,
+#   同一份二進位才能到處跑。pipewire(錄影)、avif(截圖)用不到,關掉才不會隨 build 主機有沒有裝而多出相依
+# nodownload:只抓 glm、stb(wrap 裡釘住 commit),其餘是 submodule;不准 meson 自己再抓別的
+#   (wlroots 的 wrap 都指向 HEAD,libdisplay-info 會為了測試抓整包 v4l-utils)
+meson subprojects download --sourcedir "$SRC" glm stb
 meson setup "$SRC/build" "$SRC" --buildtype=release --prefix="$GS_PREFIX" \
-    -Dwlroots:werror=false -Denable_tests=false
+    -Dwlroots:werror=false -Denable_tests=false -Dpipewire=disabled -Davif_screenshots=disabled \
+    --force-fallback-for=wlroots,libliftoff,libdisplay-info,vkroots --wrap-mode=nodownload
 ninja -C "$SRC/build" -j "$JOBS"
 ninja -C "$SRC/build" install
+# 靜態連進去的函式庫都是 MIT / BSD:二進位要附上授權
+for l in "$SRC/LICENSE" "$SRC"/subprojects/{wlroots,libliftoff,libdisplay-info,openvr,stb,vkroots}/LICENSE; do
+    install -Dm644 "$l" "$GS_PREFIX/share/licenses/$(basename "$(dirname "$l")")"
+done
 
 "$GS_PREFIX/bin/gamescope" --version 2>&1 | head -1 || true
 echo "完成。env.sh 加一行:export PATH=$GS_PREFIX/bin:\$PATH"

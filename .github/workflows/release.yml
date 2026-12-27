@@ -4,9 +4,9 @@
 # 打 tag 之前先用它確認 build 得過。
 #
 # job 依賴(tag 時):
-#   build ───────────────────────────┐
-#   build-deb ─┬─ smoke-deb(3 個發行版) ─┼─ release-deb ── mirror ── apt-repo ── aur
-#              └─ smoke-arch ───────────┘
+#   build-gamescope ─┬─ smoke-deb(3 個發行版) ─┬─ build ── release-deb ── mirror ── apt-repo ── aur
+#   build-deb ───────┴─ smoke-arch ───────────┘
+#   build 等冒煙測試:gamescope 放進 runner,runner 一 build 完就上 Release,所以要先確定它在每個發行版都跑得起來。
 #   release-deb 等 build:.deb 要加進 build 建的那個 Release、併進它的 SHA256SUMS。
 #   apt-repo 等 mirror:套件裝的 VERSION 會去抓同一個 tag 的 runner,runner 要先在 Release 與鏡像上。
 #
@@ -23,7 +23,40 @@ permissions:
   contents: write
 
 jobs:
+  # 在 26.04 上編:wlroots 要的 wayland / libdrm 更舊的發行版沒有。編出來的二進位給所有支援的發行版用,由冒煙測試把關
+  build-gamescope:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 60
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: build 依賴(與 docs/building.md 同一份清單)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential git ca-certificates meson ninja-build cmake pkg-config glslang-tools hwdata xwayland \
+            libx11-dev libx11-xcb-dev libxdamage-dev libxcomposite-dev libxcursor-dev libxrender-dev libxext-dev \
+            libxfixes-dev libxxf86vm-dev libxtst-dev libxres-dev libxmu-dev libxi-dev libxcb1-dev libxcb-composite0-dev \
+            libxcb-ewmh-dev libxcb-icccm4-dev libxcb-res0-dev libxcb-errors-dev libxcb-xinput-dev libxcb-render-util0-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libpixman-1-dev libdrm-dev libgbm-dev libvulkan-dev \
+            libudev-dev libseat-dev libinput-dev libcap-dev libdecor-0-dev libeis-dev libluajit-5.1-dev libsdl2-dev libglm-dev
+
+      # 先打包再上傳:upload-artifact 不保留執行權限
+      - name: build/build-gamescope.sh
+        run: |
+          BUILD_DIR=/tmp/build GS_PREFIX=/tmp/gamescope build/build-gamescope.sh
+          tar -C /tmp -czf gamescope.tar.gz gamescope/bin gamescope/share/licenses
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gamescope
+          path: gamescope.tar.gz
+
   build:
+    needs: [build-gamescope, smoke-deb, smoke-arch]
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -54,10 +87,17 @@ jobs:
             ${{ runner.temp }}/build/ge/*.tar.gz
           key: tarballs-${{ hashFiles('build/WINE_VERSION', 'build/WINE_SHA256', 'build/GE_PROTON_VERSION', 'build/GE_PROTON_SHA512') }}
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: gamescope
+          path: ${{ runner.temp }}
+
       - name: build/build-wine.sh
         env:
           BUILD_DIR: ${{ runner.temp }}/build
+          GAMESCOPE_DIR: ${{ runner.temp }}/gamescope
         run: |
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/gamescope.tar.gz"
           build/build-wine.sh
           cd "$BUILD_DIR" && sha256sum maplestory-tw-wine-*.tar.xz > SHA256SUMS
 
@@ -78,7 +118,7 @@ jobs:
             ${{ runner.temp }}/build/maplestory-tw-wine-*.tar.xz
             ${{ runner.temp }}/build/SHA256SUMS
 
-  # 跟 build 平行:幾十秒就打完,冒煙測試不必等 wine build 幾個小時
+  # 幾十秒就打完,冒煙測試不必等 wine build 幾個小時
   build-deb:
     runs-on: ubuntu-24.04
     outputs:
@@ -110,7 +150,7 @@ jobs:
 
   # 在乾淨的支援發行版上裝:Depends 寫錯(套件名不存在、沒開對的 component)在這裡就會裝不起來
   smoke-deb:
-    needs: build-deb
+    needs: [build-deb, build-gamescope]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -141,6 +181,18 @@ jobs:
       - name: apt-get install ./maple-cask_*.deb
         run: apt-get install -y ./maple-cask_*.deb
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: gamescope
+
+      # 只裝了套件的 Depends:缺函式庫、缺函式都在這裡失敗(LD_BIND_NOW = 全部符號當場解析)。
+      # 沒有 GPU,到 --help 為止
+      - name: runner 附的 gamescope 跑得起來
+        run: |
+          tar -xzf gamescope.tar.gz
+          for b in gamescope gamescopereaper gamescopectl; do echo "== $b"; ldd -r gamescope/bin/$b | tee ldd.out; if grep -E 'not found|undefined' ldd.out; then exit 1; fi; done
+          LD_BIND_NOW=1 gamescope/bin/gamescope --help 2>&1 | grep PerDialog
+
       # 用一般使用者跑,跟實際使用一樣(設定檔、cache 都在使用者家目錄)
       - name: maple help / 沒設定檔時要講清楚
         run: |
@@ -155,6 +207,7 @@ jobs:
 
   # repo 裡的 PKGBUILD 就是從本地 checkout 打包(docs/install.md 的 Arch 裝法):照使用者的做法跑一次 makepkg → pacman -U
   smoke-arch:
+    needs: build-gamescope
     runs-on: ubuntu-24.04
     container: archlinux:latest
     steps:
@@ -177,6 +230,16 @@ jobs:
 
       - name: pacman -U
         run: pacman -U --noconfirm packaging/arch/maple-cask-*-any.pkg.tar.zst
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gamescope
+
+      - name: runner 附的 gamescope 跑得起來(同 smoke-deb)
+        run: |
+          tar -xzf gamescope.tar.gz
+          for b in gamescope gamescopereaper gamescopectl; do echo "== $b"; ldd -r gamescope/bin/$b | tee ldd.out; if grep -E 'not found|undefined' ldd.out; then exit 1; fi; done
+          LD_BIND_NOW=1 gamescope/bin/gamescope --help 2>&1 | grep PerDialog
 
       - name: maple help
         run: |

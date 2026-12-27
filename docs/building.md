@@ -26,15 +26,21 @@ sudo apt install build-essential bison flex pkg-config python3 perl mingw-w64 cu
 
 產出的 `out/` 直接就是 `WINE_ROOT`。原始碼樹與 `obj/` 每次重跑都會重建,所以這支腳本可以無狀態地重複執行。
 
-## gamescope(選用:要看得到中文輸入法候選窗)
-發行版的 gamescope 能玩,只是看不到候選窗。要候選窗就自己編:
+## gamescope
+Release 的 runner 已經附了(`runners/current/gamescope/`),`gs-run.sh` 會自己用,一般不必編。要改 patch 才需要:
 ```bash
-sudo apt install meson ninja-build glslang-tools libsdl2-dev libinput-dev libluajit-5.1-dev   # 加上 gamescope 上游 README 的依賴
+sudo apt install build-essential git meson ninja-build cmake pkg-config glslang-tools hwdata xwayland \
+  libx11-dev libx11-xcb-dev libxdamage-dev libxcomposite-dev libxcursor-dev libxrender-dev libxext-dev \
+  libxfixes-dev libxxf86vm-dev libxtst-dev libxres-dev libxmu-dev libxi-dev libxcb1-dev libxcb-composite0-dev \
+  libxcb-ewmh-dev libxcb-icccm4-dev libxcb-res0-dev libxcb-errors-dev libxcb-xinput-dev libxcb-render-util0-dev \
+  libwayland-dev wayland-protocols libxkbcommon-dev libpixman-1-dev libdrm-dev libgbm-dev libvulkan-dev \
+  libudev-dev libseat-dev libinput-dev libcap-dev libdecor-0-dev libeis-dev libluajit-5.1-dev libsdl2-dev libglm-dev
 build/build-gamescope.sh                 # 裝到 ~/.local/share/maplestory-tw/gamescope
 ```
-然後在 `env.sh` 加 `export PATH=$HOME/.local/share/maplestory-tw/gamescope/bin:$PATH`
-(gamescope 靠 PATH 找 `gamescopereaper`,找不到會秒退)。Ubuntu 26.04 實測;24.04 的系統函式庫太舊,不建議。
-為什麼需要 gamescope、這個 patch 做什麼:[how-it-works §13](how-it-works.md)。
+用它:在 `env.sh` 加 `export PATH=$HOME/.local/share/maplestory-tw/gamescope/bin:$PATH`(gamescope 靠 PATH 找 `gamescopereaper`,
+找不到會秒退);之後 patch 有變要自己重編。或者 `GAMESCOPE_DIR=$HOME/.local/share/maplestory-tw/gamescope build/build-wine.sh`
+把它放進自己 build 的 runner。Ubuntu 26.04 實測;更舊的發行版 wayland / libdrm / libxkbcommon 低於 wlroots 0.20 的門檻,編不起來。
+為什麼需要 gamescope、這些 patch 做什麼:[how-it-works §13](how-it-works.md)。
 
 自己 build 的 runner 用法:`env.sh` 的 `WINE_ROOT` 指向 `build/out`。`maple update` 看到 `WINE_ROOT`
 不是 `runners/current` 就只更新腳本,runner 由你自己負責。

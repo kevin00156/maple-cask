@@ -7,6 +7,7 @@
 # 用法:  build/build-wine.sh                       # build 目錄預設在 ~/.local/share/maplestory-tw/build
 #        BUILD_DIR=/path JOBS=8 build/build-wine.sh
 #        GE_DIR=/path/to/GE-ProtonXX-Y build/build-wine.sh   # 已經有解開的 GE-Proton 就指過去,省下載
+#        GAMESCOPE_DIR=<build-gamescope.sh 的 GS_PREFIX> build/build-wine.sh   # 把 gamescope 一起放進 runner(Release 都有)
 # 產出:  $BUILD_DIR/out/                                     # 直接可當 WINE_ROOT
 #        $BUILD_DIR/maplestory-tw-wine-<version>.tar.xz      # Lutris / Heroic 的 wine runner
 #        tools/*.exe                                         # 輔助工具,不進 git
@@ -112,6 +113,16 @@ for c in "$REPO"/tools/*.c; do
     echo "   $cmd"
     (cd "$REPO/tools" && eval "$cmd")
 done
+
+# gs-run.sh 優先用 $WINE_ROOT/gamescope/bin 這份;沒給 GAMESCOPE_DIR 就不附,執行時用發行版的
+if [ -n "${GAMESCOPE_DIR:-}" ]; then
+    echo "== 5b. gamescope(取自 $GAMESCOPE_DIR)=="
+    mkdir -p "$OUT/gamescope/bin"
+    install -s -m 755 "$GAMESCOPE_DIR"/bin/{gamescope,gamescopereaper,gamescopectl} "$OUT/gamescope/bin/"
+    cp -r "$GAMESCOPE_DIR/share/licenses" "$OUT/gamescope/"
+    cp "$REPO"/patches/gamescope-*.patch "$OUT/gamescope/"
+    echo "gamescope $(cat "$REPO/build/GAMESCOPE_VERSION") (github.com/ValveSoftware/gamescope)" > "$OUT/gamescope/BASE"
+fi
 
 echo "== 6. 打包(LGPL:二進位旁邊附上 patch 與 base 版本)=="
 mkdir -p "$OUT/patches"
